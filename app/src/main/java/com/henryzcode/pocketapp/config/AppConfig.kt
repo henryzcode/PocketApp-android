@@ -49,7 +49,8 @@ data class AppConfig(
     // PocketLink ESP32 connection
     val manualEsp32Ip: String = "",
     val wsPort: Int = 8765,
-    val beaconPort: Int = 8766
+    val beaconPort: Int = 8766,
+    val pairPin: String = "884812"
 ) {
     fun hasVolcLlm() = volcLlmApiKey.isNotBlank() && volcLlmModel.isNotBlank()
     fun hasVolcSpeech() = volcAppId.isNotBlank() && volcAccessToken.isNotBlank()
@@ -105,7 +106,8 @@ class SettingsStore(context: Context) {
             speechSpeed = prefs.getFloat("speechSpeed", d.speechSpeed),
             manualEsp32Ip = prefs.getString("manualEsp32Ip", "") ?: "",
             wsPort = prefs.getInt("wsPort", d.wsPort),
-            beaconPort = prefs.getInt("beaconPort", d.beaconPort)
+            beaconPort = prefs.getInt("beaconPort", d.beaconPort),
+            pairPin = prefs.getString("pairPin", d.pairPin) ?: d.pairPin
         )
     }
 
@@ -143,6 +145,7 @@ class SettingsStore(context: Context) {
             .putString("manualEsp32Ip", c.manualEsp32Ip)
             .putInt("wsPort", c.wsPort)
             .putInt("beaconPort", c.beaconPort)
+            .putString("pairPin", c.pairPin)
             .apply()
     }
 }

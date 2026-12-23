@@ -4,6 +4,7 @@ import android.content.Context
 import com.henryzcode.pocketapp.ai.CloudAiEngine
 import com.henryzcode.pocketapp.config.SettingsStore
 import com.henryzcode.pocketapp.memory.ConversationMemory
+import com.henryzcode.pocketapp.protocol.EnvCrypto
 import com.henryzcode.pocketapp.protocol.LinkStatus
 import com.henryzcode.pocketapp.protocol.PocketLinkClient
 import com.henryzcode.pocketapp.protocol.PocketLinkListener
@@ -45,6 +46,9 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
     private val _activityStatus = MutableStateFlow("待机中")
     val activityStatus: StateFlow<String> = _activityStatus.asStateFlow()
 
+    private val _envSyncStatus = MutableStateFlow("未同步")
+    val envSyncStatus: StateFlow<String> = _envSyncStatus.asStateFlow()
+
     val linkStatus: StateFlow<LinkStatus> = linkClient.status
 
     fun start() {
@@ -68,6 +72,57 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
 
     override fun onConnectionChanged(connected: Boolean) {
         _activityStatus.value = if (connected) "ESP32 已接入（手机接管）" else "等待 ESP32 连接"
+    }
+
+    override fun onEnvPushAck(ok: Boolean, message: String) {
+        _envSyncStatus.value = if (ok) "推送成功：$message" else "推送失败：$message"
+    }
+
+    override fun onEnvPullResp(ok: Boolean, saltB64: String, ivB64: String, dataB64: String, message: String) {
+        if (!ok) {
+            _envSyncStatus.value = "拉取失败：${message.ifBlank { "配对密码错误" }}"
+            return
+        }
+        val mac = linkClient.status.value.esp32Mac
+        val pin = settings.current().pairPin.trim()
+        val plaintext = EnvCrypto.decrypt(pin, mac, saltB64, ivB64, dataB64)
+        if (plaintext == null) {
+            _envSyncStatus.value = "解密失败：请检查配对密码是否与 ESP32 一致"
+            return
+        }
+        var appliedCount = 0
+        settings.update { cur ->
+            val (next, cnt) = EnvCrypto.applyEnvJsonToConfig(plaintext, cur)
+            appliedCount = cnt
+            next
+        }
+        _envSyncStatus.value = "已从 ESP32 硬件 AES-256-GCM 解密并导入 $appliedCount 项配置"
+    }
+
+    fun pushEncryptedEnvToEsp32(wifiSsid: String = "", wifiPassword: String = "") {
+        val st = linkClient.status.value
+        if (!st.connected || st.esp32Mac.isBlank()) {
+            _envSyncStatus.value = "ESP32 未连接（请先连接后再加密推送）"
+            return
+        }
+        val cfg = settings.current()
+        val envJson = EnvCrypto.buildEnvJson(cfg, wifiSsid, wifiPassword)
+        val packet = EnvCrypto.encrypt(cfg.pairPin.trim(), st.esp32Mac, envJson)
+        _envSyncStatus.value = "正在 AES-256-GCM 加密推送配置..."
+        linkClient.sendEnvPush(packet)
+    }
+
+    fun pullEncryptedEnvFromEsp32() {
+        val st = linkClient.status.value
+        if (!st.connected || st.esp32Mac.isBlank()) {
+            _envSyncStatus.value = "ESP32 未连接（请先连接后再拉取）"
+            return
+        }
+        val cfg = settings.current()
+        val challenge = """{"op":"pull","ts":${System.currentTimeMillis()}}"""
+        val packet = EnvCrypto.encrypt(cfg.pairPin.trim(), st.esp32Mac, challenge)
+        _envSyncStatus.value = "正在向 ESP32 发起加密拉取认证..."
+        linkClient.sendEnvPull(packet)
     }
 
     override fun onAudioComplete(pcm16k: ByteArray, sampleRate: Int, durationMs: Int) {

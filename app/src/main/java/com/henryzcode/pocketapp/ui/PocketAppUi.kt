@@ -353,6 +353,9 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
 @Composable
 private fun SettingsTab(orchestrator: PocketOrchestrator) {
     val cfg by orchestrator.settings.config.collectAsState()
+    val envSyncStatus by orchestrator.envSyncStatus.collectAsState()
+    var wifiSsid by remember { mutableStateOf("") }
+    var wifiPassword by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -361,6 +364,40 @@ private fun SettingsTab(orchestrator: PocketOrchestrator) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("加密 .env 双向同步（硬件 AES-256-GCM）", fontWeight = FontWeight.Bold)
+                Text(
+                    "使用 ESP32-S3 硬件 AES-256-GCM + SHA-256 加密传输（零常驻内存开销），配对密码需与 ESP32 settings.json 中 companion.pair_pin 一致。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                ConfigField("配对密码 (PIN)", cfg.pairPin, secret = true) { v ->
+                    orchestrator.settings.update { it.copy(pairPin = v) }
+                }
+                ConfigField("ESP32 Wi-Fi 名称（可选，推送时顺便更新）", wifiSsid) { wifiSsid = it }
+                ConfigField("ESP32 Wi-Fi 密码（可选）", wifiPassword, secret = true) { wifiPassword = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        modifier = Modifier.weight(1f),
+                        onClick = { orchestrator.pullEncryptedEnvFromEsp32() }
+                    ) { Text("从 ESP32 拉取") }
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        onClick = { orchestrator.pushEncryptedEnvToEsp32(wifiSsid, wifiPassword) }
+                    ) { Text("加密推送到 ESP32") }
+                }
+                Text(
+                    text = "同步状态：$envSyncStatus",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF34D399)
+                )
+            }
+        }
+
         Text("通道选择", fontWeight = FontWeight.Bold)
         ProviderRow("LLM", cfg.llmProvider, listOf("auto", "volcengine", "gemini", "openai")) { v ->
             orchestrator.settings.update { it.copy(llmProvider = v) }
