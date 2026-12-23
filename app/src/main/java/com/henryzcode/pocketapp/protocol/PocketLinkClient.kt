@@ -39,6 +39,7 @@ data class LinkStatus(
     val esp32Port: Int = 8765,
     val esp32Device: String = "",
     val esp32Mac: String = "",
+    val esp32WifiSsid: String = "",
     val esp32IntHeap: Int = 0,
     val statusText: String = "正在搜索 PocketAI..."
 )
@@ -50,6 +51,7 @@ interface PocketLinkListener {
     fun onConnectionChanged(connected: Boolean)
     fun onEnvPushAck(ok: Boolean, message: String)
     fun onEnvPullResp(ok: Boolean, saltB64: String, ivB64: String, dataB64: String, message: String)
+    fun onWifiSetAck(ok: Boolean, ssid: String, message: String)
 }
 
 class PocketLinkClient(
@@ -213,6 +215,20 @@ class PocketLinkClient(
             put("salt", challenge.saltB64)
             put("iv", challenge.ivB64)
             put("data", challenge.dataB64)
+        })
+    }
+
+    fun sendShowPin() {
+        sendJson(JSONObject().apply { put("type", "show_pin") })
+    }
+
+    fun sendWifiSet(packet: EncryptedEnvPacket) {
+        sendJson(JSONObject().apply {
+            put("type", "wifi_set")
+            put("alg", "aes-256-gcm")
+            put("salt", packet.saltB64)
+            put("iv", packet.ivB64)
+            put("data", packet.dataB64)
         })
     }
 
@@ -386,6 +402,7 @@ class PocketLinkClient(
             "hello_ack" -> {
                 val dev = obj.optString("device", "PocketAI-ESP32S3")
                 val mac = obj.optString("mac", "").lowercase()
+                val wifiSsid = obj.optString("wifi_ssid", "")
                 val heap = obj.optInt("int_heap", 0)
                 _status.value = LinkStatus(
                     connected = true,
@@ -393,6 +410,7 @@ class PocketLinkClient(
                     esp32Port = targetPort,
                     esp32Device = dev,
                     esp32Mac = mac,
+                    esp32WifiSsid = wifiSsid,
                     esp32IntHeap = heap,
                     statusText = "已连接 $dev ($targetIp)"
                 )
@@ -410,6 +428,13 @@ class PocketLinkClient(
                     obj.optString("salt", ""),
                     obj.optString("iv", ""),
                     obj.optString("data", ""),
+                    obj.optString("message", "")
+                )
+            }
+            "wifi_set_ack" -> {
+                listener.onWifiSetAck(
+                    obj.optBoolean("ok", false),
+                    obj.optString("ssid", ""),
                     obj.optString("message", "")
                 )
             }

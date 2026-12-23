@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
@@ -353,7 +354,9 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
 @Composable
 private fun SettingsTab(orchestrator: PocketOrchestrator) {
     val cfg by orchestrator.settings.config.collectAsState()
+    val link by orchestrator.linkStatus.collectAsState()
     val envSyncStatus by orchestrator.envSyncStatus.collectAsState()
+    val wifiSyncStatus by orchestrator.wifiSyncStatus.collectAsState()
     var wifiSsid by remember { mutableStateOf("") }
     var wifiPassword by remember { mutableStateOf("") }
 
@@ -369,17 +372,32 @@ private fun SettingsTab(orchestrator: PocketOrchestrator) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("加密 .env 双向同步（硬件 AES-256-GCM）", fontWeight = FontWeight.Bold)
+                Text("屏幕 6 位配对码 & 加密 .env 同步", fontWeight = FontWeight.Bold)
                 Text(
-                    "使用 ESP32-S3 硬件 AES-256-GCM + SHA-256 加密传输（零常驻内存开销），配对密码需与 ESP32 settings.json 中 companion.pair_pin 一致。",
+                    "小智连上手机后会在屏幕上自动显示 6 位随机数字配对码，输入后即可用硬件 AES-256-GCM 加密互传 .env 与修改 Wi-Fi。",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFCBD5E1)
                 )
-                ConfigField("配对密码 (PIN)", cfg.pairPin, secret = true) { v ->
-                    orchestrator.settings.update { it.copy(pairPin = v) }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = cfg.pairPin,
+                        onValueChange = { v ->
+                            val digits = v.filter { it.isDigit() }.take(6)
+                            orchestrator.settings.update { it.copy(pairPin = digits) }
+                        },
+                        label = { Text("输入屏幕 6 位数字配对码") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(onClick = { orchestrator.requestShowPinOnEsp32() }) {
+                        Text("重显配对码")
+                    }
                 }
-                ConfigField("ESP32 Wi-Fi 名称（可选，推送时顺便更新）", wifiSsid) { wifiSsid = it }
-                ConfigField("ESP32 Wi-Fi 密码（可选）", wifiPassword, secret = true) { wifiPassword = it }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         modifier = Modifier.weight(1f),
@@ -387,13 +405,45 @@ private fun SettingsTab(orchestrator: PocketOrchestrator) {
                     ) { Text("从 ESP32 拉取") }
                     Button(
                         modifier = Modifier.weight(1f),
-                        onClick = { orchestrator.pushEncryptedEnvToEsp32(wifiSsid, wifiPassword) }
-                    ) { Text("加密推送到 ESP32") }
+                        onClick = { orchestrator.pushEncryptedEnvToEsp32() }
+                    ) { Text("加密推送 .env") }
                 }
                 Text(
                     text = "同步状态：$envSyncStatus",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFF34D399)
+                )
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("修改 ESP32 Wi-Fi 配置", fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (link.connected && link.esp32WifiSsid.isNotBlank())
+                        "ESP32 当前 Wi-Fi：${link.esp32WifiSsid}（${link.esp32Ip}）"
+                    else if (link.connected)
+                        "ESP32 已连接（${link.esp32Ip}）"
+                    else
+                        "ESP32 尚未连接（连上后即可远程修改其 Wi-Fi）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFF94A3B8)
+                )
+                ConfigField("新的 2.4GHz Wi-Fi 名称 (SSID)", wifiSsid) { wifiSsid = it }
+                ConfigField("新的 Wi-Fi 密码", wifiPassword, secret = true) { wifiPassword = it }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { orchestrator.updateEsp32Wifi(wifiSsid, wifiPassword) }
+                ) {
+                    Text("加密下发并立即切换 ESP32 Wi-Fi")
+                }
+                Text(
+                    text = "Wi-Fi 状态：$wifiSyncStatus",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF38BDF8)
                 )
             }
         }

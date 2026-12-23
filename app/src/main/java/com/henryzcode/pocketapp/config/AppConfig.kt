@@ -50,7 +50,7 @@ data class AppConfig(
     val manualEsp32Ip: String = "",
     val wsPort: Int = 8765,
     val beaconPort: Int = 8766,
-    val pairPin: String = "884812"
+    val pairPin: String = ""
 ) {
     fun hasVolcLlm() = volcLlmApiKey.isNotBlank() && volcLlmModel.isNotBlank()
     fun hasVolcSpeech() = volcAppId.isNotBlank() && volcAccessToken.isNotBlank()

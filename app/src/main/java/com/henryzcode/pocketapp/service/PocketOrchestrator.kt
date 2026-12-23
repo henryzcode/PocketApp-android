@@ -46,8 +46,11 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
     private val _activityStatus = MutableStateFlow("待机中")
     val activityStatus: StateFlow<String> = _activityStatus.asStateFlow()
 
-    private val _envSyncStatus = MutableStateFlow("未同步")
+    private val _envSyncStatus = MutableStateFlow("连接后请查看小智屏幕上的 6 位配对码")
     val envSyncStatus: StateFlow<String> = _envSyncStatus.asStateFlow()
+
+    private val _wifiSyncStatus = MutableStateFlow("未修改")
+    val wifiSyncStatus: StateFlow<String> = _wifiSyncStatus.asStateFlow()
 
     val linkStatus: StateFlow<LinkStatus> = linkClient.status
 
@@ -72,6 +75,47 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
 
     override fun onConnectionChanged(connected: Boolean) {
         _activityStatus.value = if (connected) "ESP32 已接入（手机接管）" else "等待 ESP32 连接"
+        if (connected) {
+            _envSyncStatus.value = "小智屏幕已显示 6 位配对码，请输入后同步"
+        }
+    }
+
+    override fun onWifiSetAck(ok: Boolean, ssid: String, message: String) {
+        _wifiSyncStatus.value = if (ok) "成功：$message" else "失败：$message"
+    }
+
+    fun requestShowPinOnEsp32() {
+        if (!linkClient.isConnected()) {
+            _envSyncStatus.value = "ESP32 未连接"
+            return
+        }
+        linkClient.sendShowPin()
+        _envSyncStatus.value = "已唤醒小智屏幕显示 6 位配对码"
+    }
+
+    fun updateEsp32Wifi(ssid: String, password: String) {
+        val cleanSsid = ssid.trim()
+        if (cleanSsid.isEmpty()) {
+            _wifiSyncStatus.value = "请输入新的 Wi-Fi 名称"
+            return
+        }
+        val st = linkClient.status.value
+        if (!st.connected || st.esp32Mac.isBlank()) {
+            _wifiSyncStatus.value = "ESP32 未连接（请先连接后再修改 Wi-Fi）"
+            return
+        }
+        val pin = settings.current().pairPin.trim()
+        if (pin.length != 6) {
+            _wifiSyncStatus.value = "请先输入小智屏幕上显示的 6 位数字配对码"
+            return
+        }
+        val payload = org.json.JSONObject().apply {
+            put("WIFI_SSID", cleanSsid)
+            put("WIFI_PASSWORD", password)
+        }.toString()
+        val pkt = EnvCrypto.encrypt(pin, st.esp32Mac, payload)
+        _wifiSyncStatus.value = "正在加密下发 Wi-Fi（$cleanSsid）..."
+        linkClient.sendWifiSet(pkt)
     }
 
     override fun onEnvPushAck(ok: Boolean, message: String) {
