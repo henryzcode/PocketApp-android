@@ -192,8 +192,8 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
 
             linkClient.sendTtsPcmChunk(pcm, offset, len, isLast)
 
-            // Pace slightly ahead of real-time playback so ESP32 ring buffer stays ~300 ms cushioned
-            val targetElapsedMs = ((offset + len) / bytesPerMs).toLong() - 280L
+            // Pace ahead of real-time playback so ESP32's 128 KB ring buffer stays ~500 ms cushioned against Wi-Fi jitter
+            val targetElapsedMs = ((offset + len) / bytesPerMs).toLong() - 500L
             val actualElapsedMs = System.currentTimeMillis() - startMs
             if (targetElapsedMs > actualElapsedMs) {
                 delay(targetElapsedMs - actualElapsedMs)

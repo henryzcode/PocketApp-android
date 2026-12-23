@@ -9,18 +9,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
@@ -139,7 +146,13 @@ fun PocketAppRoot(orchestrator: PocketOrchestrator) {
                 }
             }
         ) { innerPadding ->
-            Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .imePadding()
+            ) {
                 when (tabIndex) {
                     0 -> ChatTab(orchestrator)
                     1 -> ControlTab(orchestrator)
@@ -153,10 +166,26 @@ fun PocketAppRoot(orchestrator: PocketOrchestrator) {
 @Composable
 private fun ChatTab(orchestrator: PocketOrchestrator) {
     val entries by orchestrator.memory.entries.collectAsState()
+    val listState = rememberLazyListState()
     var inputText by remember { mutableStateOf("") }
+
+    LaunchedEffect(entries.size) {
+        if (entries.isNotEmpty()) {
+            listState.animateScrollToItem(entries.size - 1)
+        }
+    }
+
+    fun submitInput() {
+        val t = inputText.trim()
+        if (t.isNotEmpty()) {
+            inputText = ""
+            orchestrator.sendManualText(t)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -197,18 +226,12 @@ private fun ChatTab(orchestrator: PocketOrchestrator) {
                 onValueChange = { inputText = it },
                 modifier = Modifier.weight(1f),
                 placeholder = { Text("发消息给小智（如：帮我打开微信）") },
-                singleLine = true
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { submitInput() })
             )
             Spacer(Modifier.width(8.dp))
-            IconButton(
-                onClick = {
-                    val t = inputText.trim()
-                    if (t.isNotEmpty()) {
-                        inputText = ""
-                        orchestrator.sendManualText(t)
-                    }
-                }
-            ) {
+            IconButton(onClick = { submitInput() }) {
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送", tint = MaterialTheme.colorScheme.primary)
             }
         }
