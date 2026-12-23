@@ -1,0 +1,417 @@
+package com.henryzcode.pocketapp.ai
+
+import android.content.Context
+import android.util.Base64
+import com.henryzcode.pocketapp.config.AppConfig
+import com.henryzcode.pocketapp.memory.ChatEntry
+import com.henryzcode.pocketapp.tools.PhoneToolExecutor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class LlmTurnResult(
+    val replyText: String,
+    val toolsUsed: List<String> = emptyList()
+)
+
+class CloudAiEngine(
+    context: Context,
+    private val toolExecutor: PhoneToolExecutor
+) {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val systemTts = SystemTtsSynthesizer(context)
+
+    fun shutdown() {
+        systemTts.shutdown()
+    }
+
+    // ==================== 1. Speech-to-Text (STT) ====================
+
+    suspend fun transcribe(pcm16Mono: ByteArray, sampleRate: Int, cfg: AppConfig): Result<String> =
+        withContext(Dispatchers.IO) {
+            val wav = AudioHelper.wrapPcmAsWav(pcm16Mono, sampleRate)
+            val useVolc = when (cfg.sttProvider) {
+                "volcengine" -> true
+                "groq", "openai" -> false
+                else -> cfg.hasVolcSpeech()
+            }
+            if (useVolc && cfg.hasVolcSpeech()) {
+                val r = transcribeVolcengine(wav, cfg)
+                if (r.isSuccess) return@withContext r
+                if (cfg.hasGroq() || cfg.hasOpenAi()) {
+                    return@withContext transcribeWhisper(wav, cfg)
+                }
+                return@withContext r
+            }
+            if (cfg.hasGroq() || cfg.hasOpenAi()) {
+                return@withContext transcribeWhisper(wav, cfg)
+            }
+            Result.failure(IllegalStateException("请先在手机 App 设置页配置火山引擎、Groq 或 OpenAI STT 密钥"))
+        }
+
+    private fun transcribeVolcengine(wav: ByteArray, cfg: AppConfig): Result<String> {
+        return try {
+            val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+            val body = JSONObject().apply {
+                put("user", JSONObject().put("uid", "pocketapp_android"))
+                put("audio", JSONObject().put("data", b64))
+                put("request", JSONObject().apply {
+                    put("model_name", "bigmodel")
+                    put("enable_itn", true)
+                    put("enable_punc", true)
+                })
+            }
+            val req = Request.Builder()
+                .url(cfg.volcSttUrl)
+                .header("Content-Type", "application/json")
+                .header("X-Api-App-Key", cfg.volcAppId)
+                .header("X-Api-Access-Key", cfg.volcAccessToken)
+                .header("X-Api-Resource-Id", cfg.volcSttResourceId)
+                .header("X-Api-Request-Id", UUID.randomUUID().toString())
+                .header("X-Api-Sequence", "-1")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val apiCode = resp.header("X-Api-Status-Code")
+                if (!resp.isSuccessful || (apiCode != null && apiCode != "20000000")) {
+                    return Result.failure(RuntimeException("火山 STT 失败 (${resp.code}/$apiCode)"))
+                }
+                val root = JSONObject(text)
+                val transcript = root.optJSONObject("result")?.optString("text").orEmpty().trim()
+                Result.success(transcript)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun transcribeWhisper(wav: ByteArray, cfg: AppConfig): Result<String> {
+        return try {
+            val useGroq = cfg.sttProvider == "groq" || (cfg.sttProvider == "auto" && cfg.hasGroq())
+            val url = if (useGroq) cfg.groqSttUrl else "${cfg.openaiBaseUrl.trimEnd('/')}/audio/transcriptions"
+            val key = if (useGroq) cfg.groqApiKey else cfg.openaiApiKey
+            val model = if (useGroq) cfg.groqSttModel else "whisper-1"
+
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("model", model)
+                .addFormDataPart("language", "zh")
+                .addFormDataPart("file", "speech.wav", wav.toRequestBody("audio/wav".toMediaType()))
+                .build()
+
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $key")
+                .post(multipart)
+                .build()
+
+            http.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return Result.failure(RuntimeException("STT 失败 HTTP ${resp.code}"))
+                }
+                val transcript = JSONObject(text).optString("text").trim()
+                Result.success(transcript)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // ==================== 2. LLM + Native Tool-Calling Loop ====================
+
+    suspend fun chatWithTools(
+        userText: String,
+        history: List<ChatEntry>,
+        cfg: AppConfig,
+        onToolEvent: suspend (tool: String, status: String, summary: String) -> Unit
+    ): Result<LlmTurnResult> = withContext(Dispatchers.IO) {
+        val (url, apiKey, model) = resolveLlmEndpoint(cfg)
+            ?: return@withContext Result.failure(
+                IllegalStateException("请先在手机 App 设置页配置火山方舟 / Gemini / OpenAI 密钥")
+            )
+
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
+            for (h in history) {
+                put(JSONObject().put("role", h.role).put("content", h.content))
+            }
+            put(JSONObject().put("role", "user").put("content", userText))
+        }
+
+        val tools = toolExecutor.toolDefinitionsJson()
+        val toolsUsed = mutableListOf<String>()
+
+        try {
+            for (round in 0 until 5) {
+                val payload = JSONObject().apply {
+                    put("model", model)
+                    put("messages", messages)
+                    put("tools", tools)
+                    put("tool_choice", "auto")
+                    put("temperature", 0.5)
+                }
+
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $apiKey")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                val respJson = http.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(
+                            RuntimeException("LLM HTTP ${resp.code}: ${bodyStr.take(120)}")
+                        )
+                    }
+                    JSONObject(bodyStr)
+                }
+
+                val choice = respJson.optJSONArray("choices")?.optJSONObject(0)
+                    ?: return@withContext Result.failure(RuntimeException("LLM 返回为空"))
+                val msg = choice.optJSONObject("message")
+                    ?: return@withContext Result.failure(RuntimeException("LLM 缺少 message"))
+
+                val toolCalls = msg.optJSONArray("tool_calls")
+                if (toolCalls != null && toolCalls.length() > 0) {
+                    messages.put(msg)
+                    for (i in 0 until toolCalls.length()) {
+                        val tc = toolCalls.getJSONObject(i)
+                        val callId = tc.optString("id", "call_$i")
+                        val fn = tc.getJSONObject("function")
+                        val fnName = fn.optString("name")
+                        val fnArgs = fn.optString("arguments", "{}")
+
+                        onToolEvent(fnName, "running", "正在执行 $fnName...")
+                        val result = toolExecutor.execute(fnName, fnArgs)
+                        toolsUsed.add("$fnName: ${result.summary}")
+                        onToolEvent(fnName, if (result.ok) "done" else "error", result.summary)
+
+                        messages.put(JSONObject().apply {
+                            put("role", "tool")
+                            put("tool_call_id", callId)
+                            put("name", fnName)
+                            put("content", result.payloadJson)
+                        })
+                    }
+                    continue
+                }
+
+                val reply = msg.optString("content").trim()
+                if (reply.isNotEmpty()) {
+                    return@withContext Result.success(LlmTurnResult(reply, toolsUsed))
+                }
+            }
+            Result.success(LlmTurnResult("操作已完成。", toolsUsed))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun resolveLlmEndpoint(cfg: AppConfig): Triple<String, String, String>? {
+        val pref = cfg.llmProvider
+        if ((pref == "volcengine" || pref == "auto") && cfg.hasVolcLlm()) {
+            return Triple(cfg.volcLlmUrl, cfg.volcLlmApiKey, cfg.volcLlmModel)
+        }
+        if ((pref == "gemini" || pref == "auto") && cfg.hasGemini()) {
+            return Triple(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                cfg.geminiApiKey,
+                cfg.geminiModel
+            )
+        }
+        if ((pref == "openai" || pref == "auto") && cfg.hasOpenAi()) {
+            return Triple(
+                "${cfg.openaiBaseUrl.trimEnd('/')}/chat/completions",
+                cfg.openaiApiKey,
+                cfg.openaiModel
+            )
+        }
+        return null
+    }
+
+    // ==================== 3. Text-to-Speech (TTS -> 16 kHz PCM) ====================
+
+    suspend fun synthesizeSpeechPcm16k(text: String, cfg: AppConfig): PcmAudio? =
+        withContext(Dispatchers.IO) {
+            if (text.isBlank()) return@withContext null
+            val pref = cfg.ttsProvider
+
+            if ((pref == "volcengine" || pref == "auto") && cfg.hasVolcSpeech()) {
+                synthesizeVolcenginePcm(text, cfg)?.let { return@withContext it }
+            }
+            if ((pref == "gemini" || pref == "auto") && cfg.hasGemini()) {
+                synthesizeGeminiPcm(text, cfg)?.let { return@withContext it }
+            }
+            if ((pref == "openai" || pref == "auto") && cfg.hasOpenAi()) {
+                synthesizeOpenAiPcm(text, cfg)?.let { return@withContext it }
+            }
+
+            // Free offline Android system TTS fallback -> 16 kHz PCM
+            systemTts.synthesizePcm16k(text, cfg.speechSpeed)
+        }
+
+    private fun synthesizeVolcenginePcm(text: String, cfg: AppConfig): PcmAudio? {
+        return try {
+            val isV3 = cfg.volcTtsUrl.contains("/v3/")
+            if (isV3) {
+                val rate = (((cfg.speechSpeed - 1.0f) * 100f).toInt()).coerceIn(-50, 100)
+                val body = JSONObject().apply {
+                    put("user", JSONObject().put("uid", "pocketapp_android"))
+                    put("req_params", JSONObject().apply {
+                        put("text", text)
+                        put("speaker", cfg.volcTtsVoice)
+                        put("audio_params", JSONObject().apply {
+                            put("format", "pcm")
+                            put("sample_rate", 16000)
+                            put("speech_rate", rate)
+                        })
+                    })
+                }
+                val req = Request.Builder()
+                    .url(cfg.volcTtsUrl)
+                    .header("Content-Type", "application/json")
+                    .header("X-Api-App-Id", cfg.volcAppId)
+                    .header("X-Api-Access-Key", cfg.volcAccessToken)
+                    .header("X-Api-Resource-Id", cfg.volcTtsResourceId)
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val pcmOut = ByteArrayOutputStream()
+                    resp.body?.charStream()?.buffered()?.forEachLine { line ->
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("{")) {
+                            val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@forEachLine
+                            val b64 = obj.optString("data")
+                            if (b64.isNotEmpty()) {
+                                pcmOut.write(Base64.decode(b64, Base64.DEFAULT))
+                            }
+                        }
+                    }
+                    val bytes = pcmOut.toByteArray()
+                    if (bytes.isNotEmpty()) PcmAudio(bytes, 16000) else null
+                }
+            } else {
+                val body = JSONObject().apply {
+                    put("app", JSONObject().apply {
+                        put("appid", cfg.volcAppId)
+                        put("token", cfg.volcAccessToken)
+                        put("cluster", cfg.volcTtsCluster)
+                    })
+                    put("user", JSONObject().put("uid", "pocketapp_android"))
+                    put("audio", JSONObject().apply {
+                        put("voice_type", cfg.volcTtsVoice)
+                        put("encoding", "pcm")
+                        put("rate", 16000)
+                        put("speed_ratio", cfg.speechSpeed.coerceIn(0.5f, 2.0f))
+                    })
+                    put("request", JSONObject().apply {
+                        put("reqid", UUID.randomUUID().toString())
+                        put("text", text)
+                        put("operation", "query")
+                    })
+                }
+                val req = Request.Builder()
+                    .url(cfg.volcTtsUrl)
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer;${cfg.volcAccessToken}")
+                    .post(body.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val b64 = JSONObject(resp.body?.string().orEmpty()).optString("data")
+                    if (b64.isNotEmpty()) PcmAudio(Base64.decode(b64, Base64.DEFAULT), 16000) else null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun synthesizeGeminiPcm(text: String, cfg: AppConfig): PcmAudio? {
+        return try {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/${cfg.geminiTtsModel}:generateContent?key=${cfg.geminiApiKey}"
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", text)))
+                ))
+                put("generationConfig", JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put("speechConfig", JSONObject().put(
+                        "voiceConfig",
+                        JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", cfg.geminiTtsVoice))
+                    ))
+                })
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val b64 = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("inlineData")
+                    ?.optString("data").orEmpty()
+                if (b64.isEmpty()) return null
+                val pcm24k = Base64.decode(b64, Base64.DEFAULT)
+                PcmAudio(AudioHelper.resamplePcm16Mono(pcm24k, 24000, 16000), 16000)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun synthesizeOpenAiPcm(text: String, cfg: AppConfig): PcmAudio? {
+        return try {
+            val url = "${cfg.openaiBaseUrl.trimEnd('/')}/audio/speech"
+            val body = JSONObject().apply {
+                put("model", cfg.openaiTtsModel)
+                put("voice", cfg.openaiTtsVoice)
+                put("input", text)
+                put("response_format", "pcm")
+                put("speed", cfg.speechSpeed.coerceIn(0.5f, 2.0f))
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${cfg.openaiApiKey}")
+                .header("Content-Type", "application/json")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val pcm24k = resp.body?.bytes() ?: return null
+                if (pcm24k.isEmpty()) return null
+                PcmAudio(AudioHelper.resamplePcm16Mono(pcm24k, 24000, 16000), 16000)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

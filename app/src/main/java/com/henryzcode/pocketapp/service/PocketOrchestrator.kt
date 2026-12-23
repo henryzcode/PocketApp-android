@@ -1,0 +1,208 @@
+package com.henryzcode.pocketapp.service
+
+import android.content.Context
+import com.henryzcode.pocketapp.ai.CloudAiEngine
+import com.henryzcode.pocketapp.config.SettingsStore
+import com.henryzcode.pocketapp.memory.ConversationMemory
+import com.henryzcode.pocketapp.protocol.LinkStatus
+import com.henryzcode.pocketapp.protocol.PocketLinkClient
+import com.henryzcode.pocketapp.protocol.PocketLinkListener
+import com.henryzcode.pocketapp.tools.PhoneToolExecutor
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class PocketOrchestrator private constructor(context: Context) : PocketLinkListener {
+
+    companion object {
+        @Volatile
+        private var instance: PocketOrchestrator? = null
+
+        fun get(context: Context): PocketOrchestrator {
+            return instance ?: synchronized(this) {
+                instance ?: PocketOrchestrator(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+
+    val settings = SettingsStore(context)
+    val memory = ConversationMemory(context)
+    val toolExecutor = PhoneToolExecutor(context)
+    val aiEngine = CloudAiEngine(context, toolExecutor)
+    val linkClient = PocketLinkClient(context, { settings.current() }, this)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeTurnJob: Job? = null
+
+    private val _activityStatus = MutableStateFlow("待机中")
+    val activityStatus: StateFlow<String> = _activityStatus.asStateFlow()
+
+    val linkStatus: StateFlow<LinkStatus> = linkClient.status
+
+    fun start() {
+        linkClient.start()
+    }
+
+    fun stop() {
+        activeTurnJob?.cancel()
+        linkClient.stop()
+    }
+
+    override fun onWake(word: String, source: String) {
+        _activityStatus.value = "已唤醒 ($word)"
+    }
+
+    override fun onBargeIn(word: String) {
+        activeTurnJob?.cancel()
+        linkClient.sendTtsCancel()
+        _activityStatus.value = "已打断，聆听中..."
+    }
+
+    override fun onConnectionChanged(connected: Boolean) {
+        _activityStatus.value = if (connected) "ESP32 已接入（手机接管）" else "等待 ESP32 连接"
+    }
+
+    override fun onAudioComplete(pcm16k: ByteArray, sampleRate: Int, durationMs: Int) {
+        activeTurnJob?.cancel()
+        activeTurnJob = scope.launch {
+            handleVoiceTurn(pcm16k, sampleRate)
+        }
+    }
+
+    fun sendManualText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        activeTurnJob?.cancel()
+        activeTurnJob = scope.launch {
+            handleTextTurn(clean)
+        }
+    }
+
+    private suspend fun handleVoiceTurn(pcm: ByteArray, sampleRate: Int) {
+        val cfg = settings.current()
+        try {
+            _activityStatus.value = "正在语音识别..."
+            linkClient.sendState("thinking", "识别中...")
+
+            val stt = aiEngine.transcribe(pcm, sampleRate, cfg)
+            val transcript = stt.getOrElse { err ->
+                val msg = err.message ?: "语音识别失败"
+                _activityStatus.value = msg
+                linkClient.sendError(msg, speak = true)
+                return
+            }
+
+            if (transcript.isBlank()) {
+                _activityStatus.value = "未识别到有效语音"
+                linkClient.sendState("neutral", "手机已连")
+                linkClient.sendTtsCancel()
+                return
+            }
+
+            linkClient.sendSubtitle(transcript)
+            handleTextTurn(transcript)
+        } catch (_: CancellationException) {
+            // Interrupted cleanly by barge-in
+        }
+    }
+
+    private suspend fun handleTextTurn(userText: String) {
+        val cfg = settings.current()
+        try {
+            val historyBefore = memory.recentDialogueForLlm(cfg.maxHistoryTurns)
+            memory.addUser(userText, cfg.maxHistoryTurns)
+
+            _activityStatus.value = "思考中..."
+            linkClient.sendState("thinking", "思考中...")
+
+            val llmRes = aiEngine.chatWithTools(userText, historyBefore, cfg) { tool, status, summary ->
+                _activityStatus.value = summary
+                linkClient.sendToolStatus(tool, status, summary)
+                if (status != "running") {
+                    memory.addToolLog(tool, summary, cfg.maxHistoryTurns)
+                }
+            }
+
+            val reply = llmRes.getOrElse { err ->
+                val msg = err.message ?: "AI 请求失败"
+                _activityStatus.value = msg
+                memory.addAssistant("错误：$msg", cfg.maxHistoryTurns)
+                linkClient.sendError(msg, speak = true)
+                return
+            }.replyText
+
+            memory.addAssistant(reply, cfg.maxHistoryTurns)
+
+            if (!linkClient.isConnected()) {
+                _activityStatus.value = "完成（ESP32 未连接）"
+                return
+            }
+
+            _activityStatus.value = "合成语音中..."
+            linkClient.sendState("thinking", "合成语音...")
+            val audio = aiEngine.synthesizeSpeechPcm16k(reply, cfg)
+            if (audio == null || audio.pcm16Mono.isEmpty()) {
+                linkClient.sendTtsStart(16000, reply)
+                linkClient.sendTtsEnd("happy", "手机已连")
+                _activityStatus.value = "已发送文本回复"
+                return
+            }
+
+            streamAudioAndTextSynced(reply, audio.pcm16Mono, audio.sampleRate)
+            _activityStatus.value = "待机中"
+        } catch (_: CancellationException) {
+            linkClient.sendTtsCancel()
+        }
+    }
+
+    private suspend fun streamAudioAndTextSynced(reply: String, pcm: ByteArray, sampleRate: Int) {
+        _activityStatus.value = "播报中..."
+        linkClient.sendTtsStart(sampleRate)
+
+        val chunkBytes = 2048 // 64 ms @ 16 kHz 16-bit mono
+        val totalChunks = (pcm.size + chunkBytes - 1) / chunkBytes
+        val chars = reply.toCharArray()
+        var charCursor = 0
+
+        val startMs = System.currentTimeMillis()
+        val bytesPerMs = (sampleRate * 2) / 1000.0
+
+        for (idx in 0 until totalChunks) {
+            if (!scope.isActive) return
+            val offset = idx * chunkBytes
+            val len = minOf(chunkBytes, pcm.size - offset)
+            val isLast = (idx == totalChunks - 1)
+
+            // Sync subtitle slightly ahead of spoken audio progress
+            val progress = ((offset + len).toDouble() / pcm.size.toDouble()).coerceIn(0.0, 1.0)
+            val targetChars = if (isLast) chars.size else (chars.size * progress).toInt().coerceIn(0, chars.size)
+            if (targetChars > charCursor) {
+                val delta = String(chars, charCursor, targetChars - charCursor)
+                charCursor = targetChars
+                linkClient.sendTextDelta(delta)
+            }
+
+            linkClient.sendTtsPcmChunk(pcm, offset, len, isLast)
+
+            // Pace slightly ahead of real-time playback so ESP32 ring buffer stays ~300 ms cushioned
+            val targetElapsedMs = ((offset + len) / bytesPerMs).toLong() - 280L
+            val actualElapsedMs = System.currentTimeMillis() - startMs
+            if (targetElapsedMs > actualElapsedMs) {
+                delay(targetElapsedMs - actualElapsedMs)
+            }
+        }
+
+        if (charCursor < chars.size) {
+            linkClient.sendTextDelta(String(chars, charCursor, chars.size - charCursor))
+        }
+        linkClient.sendTtsEnd("happy", "手机已连")
+    }
+}

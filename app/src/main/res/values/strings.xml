@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketApp</string>
+    <string name="accessibility_service_label">PocketAI 手机控制服务</string>
+    <string name="accessibility_service_description">允许小智通过无障碍能力读取当前界面元素、点击按钮、滑动页面与输入文字，实现语音控制手机。</string>
+</resources>
