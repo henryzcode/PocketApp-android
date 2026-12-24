@@ -183,6 +183,7 @@ class CloudAiEngine(
             )
         }
 
+        toolExecutor.resetTurnState()
         toolExecutor.cloudImageGenerator = { prompt, title ->
             generateCloudImage(prompt, title, cfg)
         }
@@ -190,13 +191,8 @@ class CloudAiEngine(
             analyzeScreenScreenshot(b64, w, h, q, cfg)
         }
 
-        val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
-            for (h in history) {
-                put(JSONObject().put("role", h.role).put("content", h.content))
-            }
-            put(JSONObject().put("role", "user").put("content", userText))
-        }
+        val (msgList, currentUserMsg, olderSummary) = buildInitialMessages(cfg.systemPrompt, history, userText)
+        val collapsedSteps = mutableListOf<String>()
 
         val tools = toolExecutor.toolDefinitionsJson()
         val toolsUsed = mutableListOf<String>()
@@ -210,7 +206,15 @@ class CloudAiEngine(
 
         try {
             for (round in 0 until 24) {
-                pruneOldScreenDumps(messages, keepLatest = 2)
+                compactMessagesForRound(
+                    msgList = msgList,
+                    baseSystemPrompt = cfg.systemPrompt,
+                    olderHistorySummary = olderSummary,
+                    currentUserMsg = currentUserMsg,
+                    collapsedSteps = collapsedSteps,
+                    round = round
+                )
+                val messagesJson = JSONArray().apply { msgList.forEach { put(it) } }
                 val candidates = resolveLlmCandidates(cfg)
                 if (round > 0) {
                     val paceMs = if (candidates.firstOrNull()?.isGemini == true) 950L else 450L
@@ -221,7 +225,7 @@ class CloudAiEngine(
                 }
 
                 val respResult = callLlmWithFailover(
-                    messages = messages,
+                    messages = messagesJson,
                     tools = tools,
                     candidates = candidates,
                     onStatus = { note ->
@@ -239,7 +243,7 @@ class CloudAiEngine(
 
                 val toolCalls = msg.optJSONArray("tool_calls")
                 if (toolCalls != null && toolCalls.length() > 0) {
-                    messages.put(msg)
+                    msgList.add(msg)
                     for (i in 0 until toolCalls.length()) {
                         val tc = toolCalls.getJSONObject(i)
                         val callId = tc.optString("id", "call_$i")
@@ -264,7 +268,7 @@ class CloudAiEngine(
                             result.artwork
                         )
 
-                        messages.put(JSONObject().apply {
+                        msgList.add(JSONObject().apply {
                             put("role", "tool")
                             put("tool_call_id", callId)
                             put("name", fnName)
@@ -279,8 +283,8 @@ class CloudAiEngine(
                     // Persistence guard: don't let Xiaozhi quit halfway just because one button wasn't found!
                     if (usedUiNav && nudgeCount < 2 && round < 20 && isPrematureQuitReply(reply, lastToolFailed)) {
                         nudgeCount++
-                        messages.put(msg)
-                        messages.put(
+                        msgList.add(msg)
+                        msgList.add(
                             JSONObject().put("role", "user").put(
                                 "content",
                                 "任务还没真正做完，不要因为一次找不到按键就停止！立刻换办法坚持做到底：" +
@@ -418,22 +422,195 @@ class CloudAiEngine(
         return out
     }
 
-    private fun pruneOldScreenDumps(messages: JSONArray, keepLatest: Int = 2) {
+    /**
+     * Builds compact initial conversation messages:
+     * - Keeps the latest 2 turns verbatim (capped at 420 chars each so old essays don't explode TPM).
+     * - Folds older turns (up to 6 turns) into a single terse summary appended to the system prompt.
+     */
+    private fun buildInitialMessages(
+        baseSystemPrompt: String,
+        history: List<ChatEntry>,
+        userText: String
+    ): Triple<MutableList<JSONObject>, JSONObject, String> {
+        val recent = history.takeLast(4)
+        val older = history.dropLast(recent.size).takeLast(12)
+        val olderSummary = if (older.isNotEmpty()) {
+            older.joinToString(" / ") { h ->
+                val tag = if (h.role == "user") "U" else "A"
+                val snippet = h.content.replace('\n', ' ').trim().take(65)
+                "$tag:$snippet"
+            }.take(650)
+        } else {
+            ""
+        }
+
+        val list = ArrayList<JSONObject>(recent.size + 2)
+        val sysContent = if (olderSummary.isNotEmpty()) {
+            "$baseSystemPrompt\n[较早对话摘要] $olderSummary"
+        } else {
+            baseSystemPrompt
+        }
+        list.add(JSONObject().put("role", "system").put("content", sysContent))
+
+        for (h in recent) {
+            val clean = h.content.trim().let { if (it.length > 420) it.take(410) + "…" else it }
+            list.add(JSONObject().put("role", h.role).put("content", clean))
+        }
+        val currentUserMsg = JSONObject().put("role", "user").put("content", userText)
+        list.add(currentUserMsg)
+        return Triple(list, currentUserMsg, olderSummary)
+    }
+
+    /**
+     * 4-layer automatic context compressor (drastically cuts TPM & latency during multi-step tasks):
+     * 1. Sheds older chit-chat history once inside a multi-step tool loop (round >= 2).
+     * 2. Keeps ONLY the latest 1 full `get_screen_elements` dump; collapses all older screens to 1 line.
+     * 3. Compresses older tool outputs (strips retry hints, truncates old vision/app-list/notification payloads).
+     * 4. Enforces a hard ~11.5K char budget by atomically evicting oldest (assistant+tools) rounds into a 1-line log.
+     */
+    private fun compactMessagesForRound(
+        msgList: MutableList<JSONObject>,
+        baseSystemPrompt: String,
+        olderHistorySummary: String,
+        currentUserMsg: JSONObject,
+        collapsedSteps: MutableList<String>,
+        round: Int
+    ) {
+        // 1. Shed older pre-turn chat history once actively operating tools (round >= 2)
+        var userIdx = msgList.indexOfFirst { it === currentUserMsg }
+        if (round >= 2 && userIdx > 1) {
+            val canKeepLastPair = userIdx >= 3 &&
+                msgList[userIdx - 2].optString("role") == "user" &&
+                msgList[userIdx - 1].optString("role") == "assistant"
+            val dropEnd = if (canKeepLastPair) userIdx - 2 else userIdx
+            for (k in (dropEnd - 1) downTo 1) {
+                msgList.removeAt(k)
+            }
+            userIdx = msgList.indexOfFirst { it === currentUserMsg }
+            for (k in 1 until userIdx) {
+                val c = msgList[k].optString("content")
+                if (c.length > 160) msgList[k].put("content", c.take(150) + "…")
+            }
+        }
+
+        // 2. Keep ONLY the latest 1 full screen dump; collapse all earlier screens to 1 line
         val screenIndices = ArrayList<Int>()
-        for (i in 0 until messages.length()) {
-            val m = messages.optJSONObject(i) ?: continue
+        for (i in msgList.indices) {
+            val m = msgList[i]
             if (m.optString("role") == "tool" && m.optString("name") == "get_screen_elements") {
                 screenIndices.add(i)
             }
         }
-        val dropCount = screenIndices.size - keepLatest
-        for (k in 0 until dropCount) {
-            val m = messages.optJSONObject(screenIndices[k]) ?: continue
+        for (k in 0 until (screenIndices.size - 1)) {
+            val m = msgList[screenIndices[k]]
             val content = m.optString("content")
-            if (content.length > 120) {
-                val firstLine = content.lineSequence().firstOrNull().orEmpty()
-                m.put("content", "$firstLine (较早屏幕快照已省略)")
+            if (content.length > 90) {
+                val firstLine = content.lineSequence().firstOrNull().orEmpty().take(72)
+                m.put("content", "$firstLine (旧屏已压缩)")
             }
+        }
+
+        // 3. Compress older non-screen tool outputs (keep latest 2 tool-call rounds intact)
+        val assistantToolIndices = ArrayList<Int>()
+        for (i in msgList.indices) {
+            val m = msgList[i]
+            if (m.optString("role") == "assistant" && (m.optJSONArray("tool_calls")?.length() ?: 0) > 0) {
+                assistantToolIndices.add(i)
+            }
+        }
+        val recentBoundary = if (assistantToolIndices.size >= 2) {
+            assistantToolIndices[assistantToolIndices.size - 2]
+        } else {
+            -1
+        }
+        val compactActionTools = setOf(
+            "click_element", "input_text", "open_app", "swipe_screen",
+            "click_xy", "press_navigation", "wait_ms"
+        )
+        if (recentBoundary > 0) {
+            for (i in 0 until recentBoundary) {
+                val m = msgList[i]
+                if (m.optString("role") != "tool") continue
+                val toolName = m.optString("name")
+                if (toolName == "get_screen_elements") continue
+                val content = m.optString("content")
+                if (toolName in compactActionTools && content.length > 60) {
+                    val obj = runCatching { JSONObject(content) }.getOrNull()
+                    if (obj != null) {
+                        val ok = obj.optBoolean("ok", false)
+                        val msg = obj.optString("message").ifBlank { obj.optString("error") }.take(44)
+                        m.put("content", if (ok) "ok:$msg" else "err:$msg")
+                    } else {
+                        m.put("content", content.take(50) + "…")
+                    }
+                } else if (content.length > 130) {
+                    m.put("content", content.replace('\n', ' ').take(95) + "…(已压缩)")
+                }
+            }
+        }
+
+        // 4. Hard total context char budget (~11.5K chars) via atomic round eviction
+        fun totalChars(): Int {
+            var sum = 0
+            for (m in msgList) sum += m.toString().length
+            return sum
+        }
+
+        val maxContextChars = 11_500
+        var guard = 0
+        while (totalChars() > maxContextChars && guard < 16) {
+            guard++
+            userIdx = msgList.indexOfFirst { it === currentUserMsg }
+            // First drop all remaining pre-turn history cleanly (preserves system -> user alternation)
+            if (userIdx > 1) {
+                for (k in (userIdx - 1) downTo 1) {
+                    msgList.removeAt(k)
+                }
+                continue
+            }
+            // Collect atomic (assistant_with_tool_calls + its following tool responses) groups after userIdx
+            val groups = ArrayList<IntRange>()
+            var p = userIdx + 1
+            while (p < msgList.size) {
+                val m = msgList[p]
+                if (m.optString("role") == "assistant" && (m.optJSONArray("tool_calls")?.length() ?: 0) > 0) {
+                    var end = p
+                    while (end + 1 < msgList.size && msgList[end + 1].optString("role") == "tool") {
+                        end++
+                    }
+                    groups.add(p..end)
+                    p = end + 1
+                } else {
+                    p++
+                }
+            }
+            // Always preserve at least the latest 2 tool rounds
+            if (groups.size < 3) break
+            val oldest = groups.first()
+            val names = ArrayList<String>()
+            val tcs = msgList[oldest.first].optJSONArray("tool_calls")
+            if (tcs != null) {
+                for (j in 0 until tcs.length()) {
+                    val fn = tcs.optJSONObject(j)?.optJSONObject("function")?.optString("name").orEmpty()
+                    if (fn.isNotEmpty() && fn != "get_screen_elements" && fn != "wait_ms") names.add(fn)
+                }
+            }
+            if (names.isNotEmpty()) collapsedSteps.add(names.joinToString("+"))
+            for (k in oldest.last downTo oldest.first) {
+                msgList.removeAt(k)
+            }
+        }
+
+        // Rebuild single system message at index 0 cleanly (never adds a second system message)
+        val sysSb = StringBuilder(baseSystemPrompt)
+        if (round < 2 && olderHistorySummary.isNotEmpty()) {
+            sysSb.append("\n[较早对话摘要] ").append(olderHistorySummary)
+        }
+        if (collapsedSteps.isNotEmpty()) {
+            sysSb.append("\n[较早已完成步骤] ").append(collapsedSteps.takeLast(12).joinToString(" -> "))
+        }
+        if (msgList.isNotEmpty()) {
+            msgList[0].put("content", sysSb.toString())
         }
     }
 

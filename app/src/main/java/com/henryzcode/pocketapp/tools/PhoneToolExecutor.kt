@@ -28,6 +28,13 @@ class PhoneToolExecutor(
     /** Optional hook injected by CloudAiEngine to analyze real screen screenshots via Vision LLM. */
     var visualScreenAnalyzer: (suspend (base64Jpeg: String, screenW: Int, screenH: Int, question: String) -> String)? = null
 
+    @Volatile
+    private var lastInjectedGuidePkg: String = ""
+
+    fun resetTurnState() {
+        lastInjectedGuidePkg = ""
+    }
+
     private val commonAppPackages = mapOf(
         "微信" to "com.tencent.mm",
         "wechat" to "com.tencent.mm",
@@ -58,126 +65,122 @@ class PhoneToolExecutor(
 
     private val speakParam = Pair(
         "string",
-        "可选极简口头说明（≤12字，格式如'点了张三，进聊天'/'点了发送，发消息'，禁止说'正在点击按键'；连续步骤大多留空避免烦人）"
+        "可选简短播报(≤12字,如'点了张三,进聊天';多数留空)"
     )
 
     fun toolDefinitionsJson(): JSONArray {
         val arr = JSONArray()
         arr.put(toolDef(
             "read_notifications",
-            "静默读取手机通知栏和近期收到的消息（微信/QQ/短信等），返回发送者、内容、时间和是否支持直接回复。",
+            "静默读通知栏新消息(微信/QQ/短信)",
             mapOf(
-                "app_filter" to Pair("string", "可选：按应用名或联系人过滤"),
-                "limit" to Pair("integer", "可选：最多返回条数，默认 15")
+                "app_filter" to Pair("string", "应用或联系人过滤"),
+                "limit" to Pair("integer", "最多条数,默认15")
             ),
             emptyList()
         ))
         arr.put(toolDef(
             "reply_notification",
-            "通过通知栏直接回复某条消息（无需切换界面）。",
+            "从通知栏直接回复消息",
             mapOf(
-                "target" to Pair("string", "通知的 key、发送者姓名或应用名"),
-                "reply_text" to Pair("string", "要发送的回复内容"),
+                "target" to Pair("string", "通知key/发件人/应用名"),
+                "reply_text" to Pair("string", "回复内容"),
                 "speak" to speakParam
             ),
             listOf("target", "reply_text")
         ))
         arr.put(toolDef(
             "get_screen_elements",
-            "快速静默读取当前屏幕可见元素（I=输入框 B=可点条目/按钮/icon T=文本，带[idx]、id和坐标）。若目标已在屏幕上，立刻用 click_element 直接点击，不要绕路点搜索框。此步骤严禁播报。",
+            "静默读当前屏元素(I输入 B可点 T文本,含[idx]坐标)。目标在屏上直接点,禁播报。",
             emptyMap(),
             emptyList()
         ))
         arr.put(toolDef(
             "look_at_screen",
-            "【视觉截屏看图】截取真实手机画面并让视觉模型识别无文字图标、图片按钮、小程序/网页界面，并返回按钮含义及准确坐标 (x,y)。当 get_screen_elements 找不到按钮、遇到 icon 图标、或学习新 App 时调用！",
+            "视觉截屏看图识无文字图标/画布并返回坐标(x,y)。控件树找不到按键或学新App时用。",
             mapOf(
-                "question" to Pair("string", "想在画面中找什么按钮/图标或了解什么布局，例如'找右上角发布按钮坐标和底部图标含义'")
+                "question" to Pair("string", "要找的按钮/图标或布局问题")
             ),
             listOf("question")
         ))
         arr.put(toolDef(
             "list_installed_apps",
-            "静默列出手机上实际安装的可启动 App（附包名和[已学]标记），用于发现和学习任何手机应用。",
-            mapOf(
-                "query" to Pair("string", "可选：按关键词筛选应用名，留空返回全部常用应用")
-            ),
+            "列出手机已装可启动App及[已学]标记",
+            mapOf("query" to Pair("string", "关键词过滤,留空查全部")),
             emptyList()
         ))
         arr.put(toolDef(
             "save_app_knowledge",
-            "永久保存小智学习到的某个手机 App 界面结构、导航栏、图标含义和常用操作路径，以后打开该 App 会自动回忆。",
+            "永久保存学到的App布局、图标与路径笔记",
             mapOf(
-                "app_name" to Pair("string", "应用中文名或常用名，如'小红书'、'微信'"),
-                "package_name" to Pair("string", "可选：包名，留空自动使用当前前台 App 包名"),
-                "summary" to Pair("string", "App 核心功能与首页整体布局简述"),
-                "tabs_and_menus" to Pair("string", "底部标签页、顶部栏按钮和常见无文字图标的位置与含义"),
-                "common_flows" to Pair("string", "常用功能怎么进去、关键按钮叫什么/在哪等实战技巧")
+                "app_name" to Pair("string", "应用名"),
+                "package_name" to Pair("string", "包名,留空自动取当前前台"),
+                "summary" to Pair("string", "首页结构简述"),
+                "tabs_and_menus" to Pair("string", "标签页与图标含义"),
+                "common_flows" to Pair("string", "常用入口路径")
             ),
             listOf("app_name", "summary")
         ))
         arr.put(toolDef(
             "get_app_knowledge",
-            "读取小智之前学习并记住的手机 App 指南（留空则列出所有已学习的 App）。",
-            mapOf(
-                "query" to Pair("string", "可选：应用名或包名")
-            ),
+            "查阅已保存的App学习笔记",
+            mapOf("query" to Pair("string", "应用名或包名,留空列全部")),
             emptyList()
         ))
         arr.put(toolDef(
             "click_element",
-            "精准点击屏幕上的按钮、列表条目或文本（支持直接点 B 或 T）。强烈建议同时传 idx 和对应 text（系统会自动校验防误点），也可单传 idx、res_id 或 text。",
+            "点屏幕目标(B或T均可)。建议同时传idx与text防误点。",
             mapOf(
-                "idx" to Pair("integer", "可选：get_screen_elements 返回的元素编号 idx"),
-                "res_id" to Pair("string", "可选：按钮资源 ID 关键词"),
-                "text" to Pair("string", "可选：目标元素的可见文字或描述（与 idx 同传可自动防误点）"),
+                "idx" to Pair("integer", "元素编号idx"),
+                "res_id" to Pair("string", "资源ID"),
+                "text" to Pair("string", "可见文字或描述"),
                 "speak" to speakParam
             ),
             emptyList()
         ))
         arr.put(toolDef(
             "input_text",
-            "向屏幕输入框填入文字。可指定 idx 或 target_hint，设 auto_send=true 可输入后自动点发送/搜索。",
+            "向输入框填文字(auto_send=true自动提交)",
             mapOf(
-                "text" to Pair("string", "要输入的文字"),
-                "idx" to Pair("integer", "可选：输入框 idx 编号"),
-                "target_hint" to Pair("string", "可选：输入框提示词或 resId"),
-                "auto_send" to Pair("boolean", "可选：输入后是否自动点发送/搜索，默认 false"),
+                "text" to Pair("string", "输入内容"),
+                "idx" to Pair("integer", "输入框idx"),
+                "target_hint" to Pair("string", "输入框提示词/resId"),
+                "auto_send" to Pair("boolean", "自动点发送/搜索"),
                 "speak" to speakParam
             ),
             listOf("text")
         ))
         arr.put(toolDef(
             "click_xy",
-            "点击指定像素坐标 (x, y)。",
+            "点击像素坐标(x,y)",
             mapOf(
-                "x" to Pair("integer", "横坐标"),
-                "y" to Pair("integer", "纵坐标"),
+                "x" to Pair("integer", "x"),
+                "y" to Pair("integer", "y"),
                 "speak" to speakParam
             ),
             listOf("x", "y")
         ))
         arr.put(toolDef(
             "swipe_screen",
-            "在屏幕上滑动（up / down / left / right）。",
+            "滑动屏幕(up/down/left/right)",
             mapOf(
-                "direction" to Pair("string", "方向: up, down, left, right"),
+                "direction" to Pair("string", "up/down/left/right"),
                 "speak" to speakParam
             ),
             listOf("direction")
         ))
         arr.put(toolDef(
             "press_navigation",
-            "系统导航键：back / home / recents / notifications。",
+            "系统键: back/home/recents/notifications",
             mapOf(
-                "action" to Pair("string", "back / home / recents / notifications"),
+                "action" to Pair("string", "back/home/recents/notifications"),
                 "speak" to speakParam
             ),
             listOf("action")
         ))
         arr.put(toolDef(
             "open_app",
-            "打开手机应用（支持微信、高德地图、抖音、短信、设置等中文名或包名）。",
+            "打开手机App(中文名或包名)",
             mapOf(
                 "app_name" to Pair("string", "应用名或包名"),
                 "speak" to speakParam
@@ -186,56 +189,56 @@ class PhoneToolExecutor(
         ))
         arr.put(toolDef(
             "wait_ms",
-            "静默等待若干毫秒（例如打开 App 后等 600ms 加载再读屏）。",
-            mapOf("ms" to Pair("integer", "等待毫秒数，200~2000")),
+            "静默等待毫秒(200~2000)",
+            mapOf("ms" to Pair("integer", "毫秒")),
             listOf("ms")
         ))
         arr.put(toolDef(
             "draw_image",
-            "使用云端 AI 绘画模型生成高清画作，自动存相册并投屏到小智屏幕。",
+            "云端AI画画并投屏保存",
             mapOf(
-                "prompt" to Pair("string", "画面描述提示词"),
-                "title" to Pair("string", "简短中文标题"),
+                "prompt" to Pair("string", "画面描述"),
+                "title" to Pair("string", "短标题"),
                 "speak" to speakParam
             ),
             listOf("prompt", "title")
         ))
         arr.put(toolDef(
             "draw_canvas",
-            "使用内置 1024x1024 矢量画布作画（云端不可用时调用），自动存相册并投屏小智屏幕。",
+            "内置1024x1024矢量画板作画(云端不可用时)",
             mapOf(
-                "title" to Pair("string", "画作中文标题"),
-                "background" to Pair("string", "十六进制背景色，如 #0F172A"),
-                "shapes" to Pair("array", "图形数组：type(circle/oval/rect/round_rect/line/arc/polygon/text), color, fill, stroke_width, x, y, r, w, h, x1, y1, x2, y2, points, text, size"),
+                "title" to Pair("string", "标题"),
+                "background" to Pair("string", "背景色如#0F172A"),
+                "shapes" to Pair("array", "图形数组(circle/oval/rect/round_rect/line/arc/polygon/text)"),
                 "speak" to speakParam
             ),
             listOf("title", "background", "shapes")
         ))
         arr.put(toolDef(
             "open_url",
-            "打开网址链接。",
-            mapOf("url" to Pair("string", "完整 URL"), "speak" to speakParam),
+            "打开网址",
+            mapOf("url" to Pair("string", "URL"), "speak" to speakParam),
             listOf("url")
         ))
         arr.put(toolDef(
             "dial_phone",
-            "打开拨号盘并填入号码。",
-            mapOf("number" to Pair("string", "电话号码"), "speak" to speakParam),
+            "调起拨号",
+            mapOf("number" to Pair("string", "号码"), "speak" to speakParam),
             listOf("number")
         ))
         arr.put(toolDef(
             "set_volume",
-            "调节媒体音量（0~100 或 up/down/mute）。",
-            mapOf("level" to Pair("string", "0-100 或 up/down/mute"), "speak" to speakParam),
+            "调媒体音量(0-100/up/down/mute)",
+            mapOf("level" to Pair("string", "0-100/up/down/mute"), "speak" to speakParam),
             listOf("level")
         ))
         arr.put(toolDef(
             "set_alarm",
-            "设置系统闹钟。",
+            "设闹钟",
             mapOf(
-                "hour" to Pair("integer", "小时 0-23"),
-                "minute" to Pair("integer", "分钟 0-59"),
-                "label" to Pair("string", "可选：备注"),
+                "hour" to Pair("integer", "时0-23"),
+                "minute" to Pair("integer", "分0-59"),
+                "label" to Pair("string", "备注"),
                 "speak" to speakParam
             ),
             listOf("hour", "minute")
@@ -463,9 +466,10 @@ class PhoneToolExecutor(
             ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
         var dump = svc.dumpScreenElements()
         val pkg = svc.currentPackageName()
-        if (pkg.isNotEmpty()) {
+        if (pkg.isNotEmpty() && pkg != lastInjectedGuidePkg) {
             val learned = appKnowledge.findByPackageOrName(pkg)
             if (learned != null) {
+                lastInjectedGuidePkg = pkg
                 dump = dump + appKnowledge.formatCompact(learned) + "\n"
             }
         }

@@ -103,7 +103,7 @@ class PocketAccessibilityService : AccessibilityService() {
      * - Propagates clickability from composite clickable cards to their text labels.
      * - Retains live AccessibilityNodeInfo references for pixel-perfect ACTION_CLICK & fresh bounds.
      */
-    fun dumpScreenElements(maxNodes: Int = 90): String {
+    fun dumpScreenElements(maxNodes: Int = 72): String {
         val root = getActiveAppRoot()
             ?: return "error: 无法获取当前窗口，请确认无障碍服务已开启"
 
@@ -150,10 +150,10 @@ class PocketAccessibilityService : AccessibilityService() {
                 IndexedUiElement(
                     idx = elements.size,
                     type = type,
-                    text = text.replace('\n', ' ').take(95),
-                    desc = desc.replace('\n', ' ').take(55),
-                    hint = hint.replace('\n', ' ').take(40),
-                    resId = resId.take(32),
+                    text = text.replace('\n', ' ').take(64),
+                    desc = desc.replace('\n', ' ').take(36),
+                    hint = hint.replace('\n', ' ').take(32),
+                    resId = resId.take(22),
                     bounds = Rect(vis),
                     centerX = cx,
                     centerY = cy,
@@ -321,16 +321,19 @@ class PocketAccessibilityService : AccessibilityService() {
         lastSnapshot = finalSnapshot
 
         val pkg = root.packageName?.toString().orEmpty()
-        val sb = StringBuilder(finalSnapshot.size * 48 + 72)
+        val sb = StringBuilder(finalSnapshot.size * 38 + 64)
         sb.append("app=").append(pkg).append(' ').append(screenW).append('x').append(screenH)
-            .append(" (I=输入 B=可点条目/按钮 T=文本; 目标已在屏上请直接点idx)\n")
+            .append(" (I=输入 B=可点 T=文本; 在屏上直接点idx)\n")
         for (e in finalSnapshot) {
-            sb.append('[').append(e.idx).append("] ").append(e.type)
+            sb.append('[').append(e.idx).append("]").append(e.type)
             if (e.text.isNotEmpty()) sb.append(" \"").append(e.text).append('"')
             if (e.desc.isNotEmpty() && e.desc != e.text) sb.append(" d=\"").append(e.desc).append('"')
             if (e.hint.isNotEmpty()) sb.append(" h=\"").append(e.hint).append('"')
-            if (e.resId.isNotEmpty()) sb.append(" id=").append(e.resId)
-            if (e.focused) sb.append(" *")
+            // Only print id when helpful (inputs or unlabeled icons) to save LLM tokens
+            if (e.resId.isNotEmpty() && (e.type == "I" || (e.text.isEmpty() && (e.desc.isEmpty() || e.desc == "icon")))) {
+                sb.append(" id=").append(e.resId)
+            }
+            if (e.focused) sb.append("*")
             sb.append(" (").append(e.centerX).append(',').append(e.centerY).append(")\n")
         }
         return sb.toString()
