@@ -1,7 +1,9 @@
 package com.henryzcode.pocketapp.ui
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.provider.Settings
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
@@ -59,11 +62,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -73,6 +79,8 @@ import com.henryzcode.pocketapp.config.AppConfig
 import com.henryzcode.pocketapp.memory.ChatEntry
 import com.henryzcode.pocketapp.service.PocketOrchestrator
 import com.henryzcode.pocketapp.tools.PocketAccessibilityService
+import com.henryzcode.pocketapp.tools.PocketNotificationListener
+import kotlinx.coroutines.launch
 
 private val PocketDarkColors = darkColorScheme(
     primary = Color(0xFF38BDF8),
@@ -265,6 +273,22 @@ private fun ChatBubble(entry: ChatEntry) {
                     )
                 }
                 Text(entry.content, style = MaterialTheme.typography.bodyMedium)
+                if (!entry.imagePath.isNullOrBlank()) {
+                    val bmp = remember(entry.imagePath) {
+                        runCatching { BitmapFactory.decodeFile(entry.imagePath) }.getOrNull()
+                    }
+                    if (bmp != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = entry.content,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(220.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                    }
+                }
             }
         }
     }
@@ -273,7 +297,9 @@ private fun ChatBubble(entry: ChatEntry) {
 @Composable
 private fun ControlTab(orchestrator: PocketOrchestrator) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val a11yEnabled by PocketAccessibilityService.isEnabled.collectAsState()
+    val notifEnabled by PocketNotificationListener.isEnabled.collectAsState()
     var lastTestOutput by remember { mutableStateOf("尚未测试") }
 
     Column(
@@ -288,10 +314,10 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Android 无障碍控制权限", fontWeight = FontWeight.Bold)
+                Text("1. Android 无障碍读屏与操控权限", fontWeight = FontWeight.Bold)
                 Text(
-                    text = if (a11yEnabled) "状态：已开启（AI 可读取屏幕、点击按钮、滑动与输入文字）"
-                    else "状态：未开启（开启后 AI 才能通过语音操作任意 App）",
+                    text = if (a11yEnabled) "状态：已开启（AI 可读取屏幕内容、识别输入框/按键并精准点击）"
+                    else "状态：未开启（开启后 AI 才能读屏、找输入框并点击按键）",
                     color = if (a11yEnabled) Color(0xFF34D399) else Color(0xFFFBBF24),
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -303,38 +329,64 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
             }
         }
 
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("2. 手机消息与通知读取权限", fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (notifEnabled) "状态：已开启（AI 可直接看到微信/QQ/短信新消息并快捷回复）"
+                    else "状态：未开启（开启后可让小智播报并直接回复手机收到的消息）",
+                    color = if (notifEnabled) Color(0xFF34D399) else Color(0xFFFBBF24),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Button(onClick = {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }) {
+                    Text(if (notifEnabled) "管理通知读取权限" else "前往开启「PocketAI 消息通知读取服务」")
+                }
+            }
+        }
+
         Text("快速本地工具自测", fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    val r = orchestrator.toolExecutor.execute("get_screen_elements", "{}")
-                    lastTestOutput = "${r.summary}\n${r.payloadJson.take(280)}"
+                    scope.launch {
+                        val r = orchestrator.toolExecutor.execute("get_screen_elements", "{}")
+                        lastTestOutput = "${r.summary}\n${r.payloadJson.take(360)}"
+                    }
                 }
             ) { Text("读取屏幕") }
             OutlinedButton(
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    val r = orchestrator.toolExecutor.execute("open_app", "{\"app_name\":\"微信\"}")
-                    lastTestOutput = r.summary
+                    scope.launch {
+                        val r = orchestrator.toolExecutor.execute("read_notifications", "{}")
+                        lastTestOutput = "${r.summary}\n${r.payloadJson.take(360)}"
+                    }
                 }
-            ) { Text("打开微信") }
+            ) { Text("读取消息") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    val r = orchestrator.toolExecutor.execute("set_volume", "{\"level\":\"50\"}")
-                    lastTestOutput = r.summary
+                    orchestrator.sendManualText("帮我画一幅可爱的日落海边帆船画")
+                    lastTestOutput = "已发送画画指令，请切回「对话」页和小智屏幕查看画作"
                 }
-            ) { Text("音量 50%") }
+            ) { Text("测试画画") }
             OutlinedButton(
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    val r = orchestrator.toolExecutor.execute("press_navigation", "{\"action\":\"home\"}")
-                    lastTestOutput = r.summary
+                    scope.launch {
+                        val r = orchestrator.toolExecutor.execute("open_app", "{\"app_name\":\"微信\"}")
+                        lastTestOutput = r.summary
+                    }
                 }
-            ) { Text("返回桌面") }
+            ) { Text("打开微信") }
         }
 
         Card(
@@ -466,12 +518,42 @@ private fun SettingsTab(orchestrator: PocketOrchestrator) {
             valueRange = 0.6f..1.8f
         )
 
-        Text("火山引擎（方舟 LLM + 豆包语音）", fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("操作手机/画画时实时语音播报进度", style = MaterialTheme.typography.bodyMedium)
+            Switch(
+                checked = cfg.voiceNarrateTools,
+                onCheckedChange = { v -> orchestrator.settings.update { it.copy(voiceNarrateTools = v) } }
+            )
+        }
+
+        Text("小智人设与写作风格提示词", fontWeight = FontWeight.Bold)
+        OutlinedTextField(
+            value = cfg.systemPrompt,
+            onValueChange = { v -> orchestrator.settings.update { it.copy(systemPrompt = v) } },
+            label = { Text("System Prompt（控制说话风格与写作表现力）") },
+            minLines = 4,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedButton(onClick = {
+            orchestrator.settings.update { it.copy(systemPrompt = AppConfig.DEFAULT_SYSTEM_PROMPT) }
+        }) {
+            Text("一键恢复推荐高质量人设/写作提示词")
+        }
+
+        Text("火山引擎（方舟 LLM + 豆包语音 + 绘画）", fontWeight = FontWeight.Bold)
         ConfigField("VOLC_LLM_API_KEY", cfg.volcLlmApiKey, secret = true) { v ->
             orchestrator.settings.update { it.copy(volcLlmApiKey = v) }
         }
         ConfigField("VOLC_LLM_MODEL (如 doubao-seed-1-6-flash-250828)", cfg.volcLlmModel) { v ->
             orchestrator.settings.update { it.copy(volcLlmModel = v) }
+        }
+        ConfigField("火山绘画模型 (如 doubao-seedream-3-0-t2i-250415)", cfg.volcImageModel) { v ->
+            orchestrator.settings.update { it.copy(volcImageModel = v) }
         }
         ConfigField("VOLC_APP_ID", cfg.volcAppId) { v ->
             orchestrator.settings.update { it.copy(volcAppId = v) }

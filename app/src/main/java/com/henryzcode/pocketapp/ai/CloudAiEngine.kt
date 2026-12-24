@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Base64
 import com.henryzcode.pocketapp.config.AppConfig
 import com.henryzcode.pocketapp.memory.ChatEntry
+import com.henryzcode.pocketapp.tools.CanvasPainter
 import com.henryzcode.pocketapp.tools.PhoneToolExecutor
+import com.henryzcode.pocketapp.tools.RenderedArtwork
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +26,7 @@ data class LlmTurnResult(
 )
 
 class CloudAiEngine(
-    context: Context,
+    private val context: Context,
     private val toolExecutor: PhoneToolExecutor
 ) {
     private val http = OkHttpClient.Builder()
@@ -140,12 +142,16 @@ class CloudAiEngine(
         userText: String,
         history: List<ChatEntry>,
         cfg: AppConfig,
-        onToolEvent: suspend (tool: String, status: String, summary: String) -> Unit
+        onToolEvent: suspend (tool: String, status: String, summary: String, artwork: RenderedArtwork?) -> Unit
     ): Result<LlmTurnResult> = withContext(Dispatchers.IO) {
         val (url, apiKey, model) = resolveLlmEndpoint(cfg)
             ?: return@withContext Result.failure(
                 IllegalStateException("请先在手机 App 设置页配置火山方舟 / Gemini / OpenAI 密钥")
             )
+
+        toolExecutor.cloudImageGenerator = { prompt, title ->
+            generateCloudImage(prompt, title, cfg)
+        }
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
@@ -159,13 +165,13 @@ class CloudAiEngine(
         val toolsUsed = mutableListOf<String>()
 
         try {
-            for (round in 0 until 5) {
+            for (round in 0 until 10) {
                 val payload = JSONObject().apply {
                     put("model", model)
                     put("messages", messages)
                     put("tools", tools)
                     put("tool_choice", "auto")
-                    put("temperature", 0.5)
+                    put("temperature", 0.7)
                 }
 
                 val req = Request.Builder()
@@ -200,10 +206,11 @@ class CloudAiEngine(
                         val fnName = fn.optString("name")
                         val fnArgs = fn.optString("arguments", "{}")
 
-                        onToolEvent(fnName, "running", "正在执行 $fnName...")
+                        val narration = toolExecutor.describeToolAction(fnName, fnArgs)
+                        onToolEvent(fnName, "running", narration, null)
                         val result = toolExecutor.execute(fnName, fnArgs)
                         toolsUsed.add("$fnName: ${result.summary}")
-                        onToolEvent(fnName, if (result.ok) "done" else "error", result.summary)
+                        onToolEvent(fnName, if (result.ok) "done" else "error", result.summary, result.artwork)
 
                         messages.put(JSONObject().apply {
                             put("role", "tool")
@@ -225,6 +232,120 @@ class CloudAiEngine(
             Result.failure(e)
         }
     }
+
+    // ==================== 2.5 Cloud AI Image Generation (画画) ====================
+
+    suspend fun generateCloudImage(prompt: String, title: String, cfg: AppConfig): RenderedArtwork? =
+        withContext(Dispatchers.IO) {
+            if (cfg.volcLlmApiKey.isNotBlank() && cfg.volcImageModel.isNotBlank()) {
+                generateOpenAiStyleImage(
+                    url = "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+                    apiKey = cfg.volcLlmApiKey,
+                    model = cfg.volcImageModel,
+                    prompt = prompt,
+                    title = title
+                )?.let { return@withContext it }
+            }
+            if (cfg.hasGemini()) {
+                generateGeminiImage(prompt, title, cfg)?.let { return@withContext it }
+            }
+            if (cfg.hasOpenAi() && cfg.openaiImageModel.isNotBlank()) {
+                generateOpenAiStyleImage(
+                    url = "${cfg.openaiBaseUrl.trimEnd('/')}/images/generations",
+                    apiKey = cfg.openaiApiKey,
+                    model = cfg.openaiImageModel,
+                    prompt = prompt,
+                    title = title
+                )?.let { return@withContext it }
+            }
+            null
+        }
+
+    private fun generateOpenAiStyleImage(
+        url: String,
+        apiKey: String,
+        model: String,
+        prompt: String,
+        title: String
+    ): RenderedArtwork? {
+        return try {
+            val body = JSONObject().apply {
+                put("model", model)
+                put("prompt", prompt)
+                put("size", "1024x1024")
+                put("response_format", "b64_json")
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .header("Content-Type", "application/json")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val first = root.optJSONArray("data")?.optJSONObject(0) ?: return null
+                val b64 = first.optString("b64_json")
+                val rawBytes = if (b64.isNotEmpty()) {
+                    Base64.decode(b64, Base64.DEFAULT)
+                } else {
+                    val imgUrl = first.optString("url")
+                    if (imgUrl.isBlank()) return null
+                    http.newCall(Request.Builder().url(imgUrl).get().build()).execute().use { r ->
+                        if (r.isSuccessful) r.body?.bytes() else null
+                    }
+                } ?: return null
+                CanvasPainter.decodeImageBytesAndSave(context, rawBytes, title)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun generateGeminiImage(prompt: String, title: String, cfg: AppConfig): RenderedArtwork? {
+        return try {
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-preview-image-generation:generateContent?key=${cfg.geminiApiKey}"
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                ))
+                put("generationConfig", JSONObject().apply {
+                    put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+                })
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val parts = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts") ?: return null
+                for (i in 0 until parts.length()) {
+                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                    val b64 = inline.optString("data")
+                    if (b64.isNotEmpty()) {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        return CanvasPainter.decodeImageBytesAndSave(context, bytes, title)
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun synthesizeFastLocalNarration(text: String, cfg: AppConfig): PcmAudio? =
+        withContext(Dispatchers.IO) {
+            systemTts.synthesizePcm16k(text, (cfg.speechSpeed * 1.05f).coerceIn(0.6f, 1.9f))
+                ?: synthesizeSpeechPcm16k(text, cfg)
+        }
 
     private fun resolveLlmEndpoint(cfg: AppConfig): Triple<String, String, String>? {
         val pref = cfg.llmProvider

@@ -13,6 +13,7 @@ data class ChatEntry(
     val role: String, // "user", "assistant", "tool"
     val content: String,
     val toolName: String? = null,
+    val imagePath: String? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -33,8 +34,8 @@ class ConversationMemory(context: Context) {
     }
 
     @Synchronized
-    fun addToolLog(toolName: String, summary: String, maxTurns: Int) {
-        append(ChatEntry(role = "tool", content = summary, toolName = toolName), maxTurns)
+    fun addToolLog(toolName: String, summary: String, maxTurns: Int, imagePath: String? = null) {
+        append(ChatEntry(role = "tool", content = summary, toolName = toolName, imagePath = imagePath), maxTurns)
     }
 
     @Synchronized

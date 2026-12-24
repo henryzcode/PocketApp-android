@@ -12,10 +12,14 @@ import org.json.JSONObject
 data class ToolResult(
     val ok: Boolean,
     val summary: String,
-    val payloadJson: String
+    val payloadJson: String,
+    val artwork: RenderedArtwork? = null
 )
 
 class PhoneToolExecutor(private val context: Context) {
+
+    /** Optional hook injected by CloudAiEngine to invoke cloud image generation from draw_image. */
+    var cloudImageGenerator: (suspend (prompt: String, title: String) -> RenderedArtwork?)? = null
 
     private val commonAppPackages = mapOf(
         "微信" to "com.tencent.mm",
@@ -35,6 +39,8 @@ class PhoneToolExecutor(private val context: Context) {
         "qq音乐" to "com.tencent.qqmusic",
         "qq" to "com.tencent.mobileqq",
         "美团" to "com.sankuai.meituan",
+        "短信" to "com.samsung.android.messaging",
+        "信息" to "com.samsung.android.messaging",
         "设置" to "com.android.settings",
         "settings" to "com.android.settings",
         "相机" to "com.sec.android.app.camera",
@@ -46,21 +52,48 @@ class PhoneToolExecutor(private val context: Context) {
     fun toolDefinitionsJson(): JSONArray {
         val arr = JSONArray()
         arr.put(toolDef(
-            "open_app",
-            "打开手机上的指定应用（支持中文名如微信、高德地图、抖音、设置，或英文包名）。",
-            mapOf("app_name" to Pair("string", "要打开的应用名称或包名")),
-            listOf("app_name")
+            "read_notifications",
+            "读取手机通知栏和近期收到的消息（如微信、QQ、短信、钉钉等），返回发送者、消息内容、时间以及是否支持快捷回复。",
+            mapOf(
+                "app_filter" to Pair("string", "可选：按应用名或联系人过滤，例如 微信、短信、张三"),
+                "limit" to Pair("integer", "可选：最多返回条数，默认 15")
+            ),
+            emptyList()
+        ))
+        arr.put(toolDef(
+            "reply_notification",
+            "通过通知栏快捷回复入口直接回复某条消息（无需切换界面，适合微信/短信/QQ等支持直接回复的通知）。",
+            mapOf(
+                "target" to Pair("string", "通知的 key、发送者姓名或应用名"),
+                "reply_text" to Pair("string", "要发送的回复内容")
+            ),
+            listOf("target", "reply_text")
         ))
         arr.put(toolDef(
             "get_screen_elements",
-            "读取当前手机屏幕上的可见文字、按钮、输入框和坐标，操作界面前优先调用。",
+            "深度读取当前手机屏幕上的所有可见元素（含消息文字、输入框 type=input、按钮 type=button、编号 idx、资源ID resId、提示词 hint 和中心坐标 x/y）。找输入框、看屏幕消息或判断按哪个键前务必先调用。",
             emptyMap(),
             emptyList()
         ))
         arr.put(toolDef(
             "click_element",
-            "根据文字或描述点击当前屏幕上的按钮或条目。",
-            mapOf("text" to Pair("string", "按钮或元素上的文字")),
+            "精准点击屏幕上的目标按钮或条目。支持传编号 idx（最精准，适合无文字图标按钮）、资源ID res_id 或按钮文字 text。",
+            mapOf(
+                "idx" to Pair("integer", "可选：get_screen_elements 返回的元素编号 idx"),
+                "res_id" to Pair("string", "可选：按钮资源 ID 关键词，如 send、search、back"),
+                "text" to Pair("string", "可选：按钮上的可见文字或描述")
+            ),
+            emptyList()
+        ))
+        arr.put(toolDef(
+            "input_text",
+            "向屏幕上的输入框填入文字。可指定 get_screen_elements 返回的输入框编号 idx 或提示词 target_hint，并可设 auto_send=true 自动点击发送/搜索键。",
+            mapOf(
+                "text" to Pair("string", "要输入的文字内容"),
+                "idx" to Pair("integer", "可选：输入框的 idx 编号"),
+                "target_hint" to Pair("string", "可选：输入框的提示词、文字或 resId"),
+                "auto_send" to Pair("boolean", "可选：输入完成后是否自动点击发送/搜索按钮，默认 false")
+            ),
             listOf("text")
         ))
         arr.put(toolDef(
@@ -74,24 +107,46 @@ class PhoneToolExecutor(private val context: Context) {
         ))
         arr.put(toolDef(
             "swipe_screen",
-            "在屏幕上滑动（例如向上滑翻页、向下滑刷新）。",
+            "在屏幕上滑动（up 上滑翻页 / down 下滑刷新 / left / right）。",
             mapOf("direction" to Pair("string", "方向: up, down, left, right")),
             listOf("direction")
         ))
         arr.put(toolDef(
-            "input_text",
-            "在当前聚焦或指定提示词的输入框中填入文字。",
-            mapOf(
-                "text" to Pair("string", "要输入的文字"),
-                "target_hint" to Pair("string", "可选：输入框提示词或名称")
-            ),
-            listOf("text")
-        ))
-        arr.put(toolDef(
             "press_navigation",
-            "执行系统导航操作：返回(back)、回桌面(home)、最近任务(recents)、下拉通知栏(notifications)。",
+            "执行系统导航键：返回(back)、回桌面(home)、最近任务(recents)、下拉通知栏(notifications)。",
             mapOf("action" to Pair("string", "back / home / recents / notifications")),
             listOf("action")
+        ))
+        arr.put(toolDef(
+            "open_app",
+            "打开手机上的指定应用（支持中文名如微信、高德地图、抖音、短信、设置，或英文包名）。",
+            mapOf("app_name" to Pair("string", "要打开的应用名称或包名")),
+            listOf("app_name")
+        ))
+        arr.put(toolDef(
+            "wait_ms",
+            "等待若干毫秒（例如打开 App 后等 800~1200 毫秒让界面加载完成，再读取屏幕）。",
+            mapOf("ms" to Pair("integer", "等待毫秒数，范围 200~3000")),
+            listOf("ms")
+        ))
+        arr.put(toolDef(
+            "draw_image",
+            "使用云端 AI 绘画模型（火山引擎 Seedream / Gemini / OpenAI）生成精美高清画作，自动保存到手机相册并在小智屏幕展示。",
+            mapOf(
+                "prompt" to Pair("string", "详细的画面描述提示词（含主体、构图、光影、画风）"),
+                "title" to Pair("string", "简短中文画作标题（8字以内）")
+            ),
+            listOf("prompt", "title")
+        ))
+        arr.put(toolDef(
+            "draw_canvas",
+            "使用内置 1024x1024 矢量画布亲自作画（零额外费用，云端绘画不可用时或画简笔画/插画/图标时调用）。画作自动保存相册并投屏到小智屏幕。",
+            mapOf(
+                "title" to Pair("string", "画作中文标题"),
+                "background" to Pair("string", "十六进制背景色，例如 #0F172A 或 #FFF8E7"),
+                "shapes" to Pair("array", "图形数组，每项为对象：type(circle/oval/rect/round_rect/line/arc/polygon/text), color(#RRGGBB), fill(bool), stroke_width, x, y, r, w, h, x1, y1, x2, y2, start_angle, sweep_angle, points([[x,y],...]), text, size")
+            ),
+            listOf("title", "background", "shapes")
         ))
         arr.put(toolDef(
             "open_url",
@@ -124,22 +179,145 @@ class PhoneToolExecutor(private val context: Context) {
         return arr
     }
 
-    fun execute(name: String, argsJson: String): ToolResult {
+    /** Human-friendly spoken Chinese narration announced before executing each tool. */
+    fun describeToolAction(name: String, argsJson: String): String {
         val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
         return when (name) {
+            "read_notifications" -> {
+                val f = args.optString("app_filter").trim()
+                if (f.isNotEmpty()) "正在帮你查看${f}的新消息" else "正在帮你查看手机收到的消息"
+            }
+            "reply_notification" -> "正在直接回复${args.optString("target")}的消息"
+            "get_screen_elements" -> "正在读取当前手机屏幕上的内容和按键"
+            "click_element" -> {
+                val t = args.optString("text").ifBlank { args.optString("res_id") }
+                if (t.isNotBlank()) "正在点击${t}" else "正在点击目标按键"
+            }
+            "click_xy" -> "正在点击屏幕指定位置"
+            "input_text" -> "正在往输入框填入文字"
+            "swipe_screen" -> when (args.optString("direction").lowercase()) {
+                "up" -> "正在向上滑动屏幕"
+                "down" -> "正在向下滑动屏幕"
+                "left" -> "正在向左滑动屏幕"
+                "right" -> "正在向右滑动屏幕"
+                else -> "正在滑动屏幕"
+            }
+            "press_navigation" -> when (args.optString("action").lowercase()) {
+                "back" -> "正在返回上一页"
+                "home" -> "正在回到手机桌面"
+                "recents" -> "正在打开最近任务"
+                "notifications" -> "正在下拉通知栏"
+                else -> "正在执行导航操作"
+            }
+            "open_app" -> "正在帮你打开${args.optString("app_name")}"
+            "wait_ms" -> "" // Silent brief wait
+            "draw_image" -> {
+                val title = args.optString("title").ifBlank { "画作" }
+                "好的，正在为你绘制${title}，请稍等一下"
+            }
+            "draw_canvas" -> {
+                val title = args.optString("title").ifBlank { "画作" }
+                "好的，正在用画板为你绘制${title}"
+            }
+            "open_url" -> "正在为你打开网页"
+            "dial_phone" -> "正在调起拨号盘"
+            "set_volume" -> "正在调整手机音量"
+            "set_alarm" -> "正在为你设置闹钟"
+            else -> "正在执行操作"
+        }
+    }
+
+    suspend fun execute(name: String, argsJson: String): ToolResult {
+        val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
+        return when (name) {
+            "read_notifications" -> readNotifications(args.optString("app_filter", ""), args.optInt("limit", 15))
+            "reply_notification" -> replyNotification(args.optString("target"), args.optString("reply_text"))
             "open_app" -> openApp(args.optString("app_name"))
             "get_screen_elements" -> getScreenElements()
-            "click_element" -> clickElement(args.optString("text"))
+            "click_element" -> clickElement(args)
             "click_xy" -> clickXy(args.optInt("x", -1), args.optInt("y", -1))
             "swipe_screen" -> swipeScreen(args.optString("direction", "up"))
-            "input_text" -> inputText(args.optString("text"), args.optString("target_hint", ""))
+            "input_text" -> inputText(args)
             "press_navigation" -> pressNavigation(args.optString("action", "back"))
+            "wait_ms" -> {
+                val ms = args.optLong("ms", 800L).coerceIn(150L, 3000L)
+                kotlinx.coroutines.delay(ms)
+                ToolResult(true, "等待完成", "{\"ok\":true,\"waited_ms\":$ms}")
+            }
+            "draw_image" -> drawImage(args.optString("prompt"), args.optString("title", "小智画作"))
+            "draw_canvas" -> drawCanvas(args)
             "open_url" -> openUrl(args.optString("url"))
             "dial_phone" -> dialPhone(args.optString("number"))
             "set_volume" -> setVolume(args.optString("level"))
             "set_alarm" -> setAlarm(args.optInt("hour", 8), args.optInt("minute", 0), args.optString("label", "小智闹钟"))
             else -> ToolResult(false, "未知工具: $name", "{\"error\":\"unknown tool\"}")
         }
+    }
+
+    private fun readNotifications(appFilter: String, limit: Int): ToolResult {
+        val svc = PocketNotificationListener.instance
+            ?: return ToolResult(
+                false,
+                "未开启通知读取权限，请在手机控制页开启「PocketAI 消息通知读取服务」",
+                "{\"error\":\"notification listener disabled\"}"
+            )
+        val json = svc.readNotificationsJson(appFilter, limit)
+        return ToolResult(true, "已读取手机消息通知", json)
+    }
+
+    private fun replyNotification(target: String, replyText: String): ToolResult {
+        val svc = PocketNotificationListener.instance
+            ?: return ToolResult(false, "未开启通知读取权限", "{\"error\":\"notification listener disabled\"}")
+        val (ok, msg) = svc.replyToNotification(target, replyText)
+        return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+    }
+
+    private suspend fun drawImage(prompt: String, title: String): ToolResult {
+        val gen = cloudImageGenerator
+        if (gen != null) {
+            val art = gen(prompt, title)
+            if (art != null) {
+                val galleryNote = if (art.savedToGallery) "并保存到手机相册" else ""
+                return ToolResult(
+                    ok = true,
+                    summary = "已绘制「${art.title}」$galleryNote",
+                    payloadJson = JSONObject().apply {
+                        put("ok", true)
+                        put("title", art.title)
+                        put("saved_to_gallery", art.savedToGallery)
+                        put("shown_on_esp32", true)
+                    }.toString(),
+                    artwork = art
+                )
+            }
+        }
+        return ToolResult(
+            ok = false,
+            summary = "云端绘画通道未配置或不可用，请改用 draw_canvas 矢量画板亲自作画",
+            payloadJson = "{\"error\":\"cloud_image_unavailable\",\"hint\":\"call draw_canvas tool with detailed vector shapes on a 1024x1024 canvas instead\"}"
+        )
+    }
+
+    private fun drawCanvas(args: JSONObject): ToolResult {
+        val title = args.optString("title", "小智画作")
+        val bg = args.optString("background", "#0F172A")
+        val shapes = args.optJSONArray("shapes") ?: JSONArray()
+        if (shapes.length() == 0) {
+            return ToolResult(false, "画板图形为空", "{\"error\":\"shapes array is empty\"}")
+        }
+        val art = CanvasPainter.renderVectorArtwork(context, title, bg, shapes)
+        val galleryNote = if (art.savedToGallery) "并保存到相册" else ""
+        return ToolResult(
+            ok = true,
+            summary = "已用画板绘制「${art.title}」$galleryNote",
+            payloadJson = JSONObject().apply {
+                put("ok", true)
+                put("title", art.title)
+                put("saved_to_gallery", art.savedToGallery)
+                put("shown_on_esp32", true)
+            }.toString(),
+            artwork = art
+        )
     }
 
     private fun openApp(appName: String): ToolResult {
@@ -153,7 +331,6 @@ class PhoneToolExecutor(private val context: Context) {
             return ToolResult(true, "已打开系统设置", "{\"ok\":true,\"app\":\"设置\"}")
         }
 
-        // 1) Direct package or curated alias
         val directPkg = commonAppPackages[query.lowercase()] ?: query
         pm.getLaunchIntentForPackage(directPkg)?.let { intent ->
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -161,7 +338,6 @@ class PhoneToolExecutor(private val context: Context) {
             return ToolResult(true, "已打开 $query", "{\"ok\":true,\"package\":\"$directPkg\"}")
         }
 
-        // 2) Fuzzy match installed launcher apps
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
         val matched = apps.firstOrNull { info ->
@@ -187,14 +363,30 @@ class PhoneToolExecutor(private val context: Context) {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
         val json = svc.dumpScreenElements()
-        return ToolResult(true, "已读取当前屏幕", json)
+        return ToolResult(true, "已读取当前屏幕元素与消息", json)
     }
 
-    private fun clickElement(text: String): ToolResult {
+    private fun clickElement(args: JSONObject): ToolResult {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
-        val ok = svc.clickByText(text)
-        return ToolResult(ok, if (ok) "已点击「$text」" else "未找到「$text」", "{\"ok\":$ok}")
+        if (args.has("idx") && !args.isNull("idx")) {
+            val idx = args.optInt("idx", -1)
+            if (idx >= 0) {
+                val (ok, msg) = svc.clickByIndex(idx)
+                return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+            }
+        }
+        val resId = args.optString("res_id").trim()
+        if (resId.isNotEmpty()) {
+            val ok = svc.clickByResId(resId)
+            if (ok) return ToolResult(true, "已点击按钮($resId)", "{\"ok\":true}")
+        }
+        val text = args.optString("text").trim()
+        if (text.isNotEmpty()) {
+            val ok = svc.clickByText(text)
+            return ToolResult(ok, if (ok) "已点击「$text」" else "未找到「$text」", "{\"ok\":$ok}")
+        }
+        return ToolResult(false, "未提供 idx、res_id 或 text", "{\"error\":\"missing target\"}")
     }
 
     private fun clickXy(x: Int, y: Int): ToolResult {
@@ -221,11 +413,15 @@ class PhoneToolExecutor(private val context: Context) {
         return ToolResult(ok, "向 $direction 滑动", "{\"ok\":$ok}")
     }
 
-    private fun inputText(text: String, hint: String): ToolResult {
+    private fun inputText(args: JSONObject): ToolResult {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
-        val ok = svc.inputText(text, hint.ifBlank { null })
-        return ToolResult(ok, if (ok) "已输入文字" else "未找到输入框", "{\"ok\":$ok}")
+        val text = args.optString("text")
+        val hint = args.optString("target_hint", "")
+        val idx = if (args.has("idx") && !args.isNull("idx")) args.optInt("idx", -1) else -1
+        val autoSend = args.optBoolean("auto_send", false)
+        val (ok, msg) = svc.inputText(text, hint.ifBlank { null }, idx, autoSend)
+        return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
     }
 
     private fun pressNavigation(action: String): ToolResult {

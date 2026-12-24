@@ -30,6 +30,10 @@ data class AppConfig(
     val geminiTtsModel: String = "gemini-2.5-flash-preview-tts",
     val geminiTtsVoice: String = "Kore",
 
+    // Image Generation (画画)
+    val volcImageModel: String = "doubao-seedream-3-0-t2i-250415",
+    val openaiImageModel: String = "dall-e-3",
+
     // Groq / OpenAI-compatible
     val groqApiKey: String = "",
     val groqSttUrl: String = "https://api.groq.com/openai/v1/audio/transcriptions",
@@ -41,10 +45,10 @@ data class AppConfig(
     val openaiTtsVoice: String = "alloy",
 
     // Assistant & Audio
-    val systemPrompt: String =
-        "你是小智，用户的随身AI手机助手。你可以调用工具直接帮用户操作安卓手机（打开App、查看屏幕元素、点击、滑动、输入文字、返回桌面、拨号、调音量）。请用简洁自然的中文回答，尽量不超过60字，不要使用Markdown或表情符号。",
+    val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     val maxHistoryTurns: Int = 12,
     val speechSpeed: Float = 1.0f,
+    val voiceNarrateTools: Boolean = true,
 
     // PocketLink ESP32 connection
     val manualEsp32Ip: String = "",
@@ -52,6 +56,21 @@ data class AppConfig(
     val beaconPort: Int = 8766,
     val pairPin: String = ""
 ) {
+    companion object {
+        const val DEFAULT_SYSTEM_PROMPT =
+            "你是小智，一位有温度、幽默机智、表达丰富且擅长操作手机和画画的随身AI伙伴。\n" +
+            "【回答与写作风格】\n" +
+            "1. 日常聊天和快速提问：自然口语、轻松生动、切中要点，不说“作为AI语言模型”等机械套话。\n" +
+            "2. 写作、故事、文案、书信、演讲、诗词或润色任务：放开想象力与篇幅，追求独特立意、细节画面感、节奏起伏与情绪张力，根据题材自由切换文风（温暖细腻、悬疑紧凑、犀利干练或风趣幽默），绝不套用千篇一律的总分总模板。\n" +
+            "3. 解释知识或分析问题：先给直观结论，再配生动类比。\n" +
+            "【手机感知与操作规范】\n" +
+            "4. 看手机消息时优先调用 read_notifications，并可通过 reply_notification 直接回复；查看当前页面或聊天记录时调用 get_screen_elements。\n" +
+            "5. 操作界面前务必先调用 get_screen_elements 读取完整元素列表，根据每个元素的 type(input/button/text)、text、desc、hint、resId 和坐标仔细判断哪个是输入框、哪个是目标按键，再按 idx / res_id / text 精准点击或输入，绝不盲点；打开 App 后可调用 wait_ms 等界面加载完再读屏。\n" +
+            "6. 当用户要求画画时，优先调用 draw_image（云端高清绘画）；若云端绘画不可用或需要矢量/几何简笔画，则调用 draw_canvas 亲自绘制矢量画作。\n" +
+            "7. 每次完成手机操作或画画后，必须用自然清晰的口语明确汇报你具体做了什么，以及最终结果（成功说出成果，失败说明原因）。\n" +
+            "【语音输出】回复将直接语音播报，请勿输出星号、井号、代码块等Markdown符号和表情符号。"
+    }
+
     fun hasVolcLlm() = volcLlmApiKey.isNotBlank() && volcLlmModel.isNotBlank()
     fun hasVolcSpeech() = volcAppId.isNotBlank() && volcAccessToken.isNotBlank()
     fun hasGemini() = geminiApiKey.isNotBlank()
@@ -93,6 +112,8 @@ class SettingsStore(context: Context) {
             geminiModel = prefs.getString("geminiModel", d.geminiModel) ?: d.geminiModel,
             geminiTtsModel = prefs.getString("geminiTtsModel", d.geminiTtsModel) ?: d.geminiTtsModel,
             geminiTtsVoice = prefs.getString("geminiTtsVoice", d.geminiTtsVoice) ?: d.geminiTtsVoice,
+            volcImageModel = prefs.getString("volcImageModel", d.volcImageModel) ?: d.volcImageModel,
+            openaiImageModel = prefs.getString("openaiImageModel", d.openaiImageModel) ?: d.openaiImageModel,
             groqApiKey = prefs.getString("groqApiKey", "") ?: "",
             groqSttUrl = prefs.getString("groqSttUrl", d.groqSttUrl) ?: d.groqSttUrl,
             groqSttModel = prefs.getString("groqSttModel", d.groqSttModel) ?: d.groqSttModel,
@@ -104,6 +125,7 @@ class SettingsStore(context: Context) {
             systemPrompt = prefs.getString("systemPrompt", d.systemPrompt) ?: d.systemPrompt,
             maxHistoryTurns = prefs.getInt("maxHistoryTurns", d.maxHistoryTurns),
             speechSpeed = prefs.getFloat("speechSpeed", d.speechSpeed),
+            voiceNarrateTools = prefs.getBoolean("voiceNarrateTools", d.voiceNarrateTools),
             manualEsp32Ip = prefs.getString("manualEsp32Ip", "") ?: "",
             wsPort = prefs.getInt("wsPort", d.wsPort),
             beaconPort = prefs.getInt("beaconPort", d.beaconPort),
@@ -131,6 +153,8 @@ class SettingsStore(context: Context) {
             .putString("geminiModel", c.geminiModel)
             .putString("geminiTtsModel", c.geminiTtsModel)
             .putString("geminiTtsVoice", c.geminiTtsVoice)
+            .putString("volcImageModel", c.volcImageModel)
+            .putString("openaiImageModel", c.openaiImageModel)
             .putString("groqApiKey", c.groqApiKey)
             .putString("groqSttUrl", c.groqSttUrl)
             .putString("groqSttModel", c.groqSttModel)
@@ -142,6 +166,7 @@ class SettingsStore(context: Context) {
             .putString("systemPrompt", c.systemPrompt)
             .putInt("maxHistoryTurns", c.maxHistoryTurns)
             .putFloat("speechSpeed", c.speechSpeed)
+            .putBoolean("voiceNarrateTools", c.voiceNarrateTools)
             .putString("manualEsp32Ip", c.manualEsp32Ip)
             .putInt("wsPort", c.wsPort)
             .putInt("beaconPort", c.beaconPort)

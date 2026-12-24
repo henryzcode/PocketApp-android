@@ -178,12 +178,41 @@ class PocketLinkClient(
         return ws.send(frame.toByteString(0, frame.size))
     }
 
-    fun sendTtsEnd(face: String = "happy", statusText: String = "手机已连") {
+    fun sendTtsEnd(face: String = "happy", statusText: String = "手机已连", keepTurn: Boolean = false) {
         sendJson(JSONObject().apply {
             put("type", "tts_end")
             put("face", face)
             put("status", statusText)
+            if (keepTurn) put("keep_turn", true)
         })
+    }
+
+    suspend fun sendArtworkRgb565(rgb565: ByteArray, width: Int, height: Int, caption: String) {
+        val ws = webSocket ?: return
+        sendJson(JSONObject().apply {
+            put("type", "img_start")
+            put("width", width)
+            put("height", height)
+            put("caption", caption.take(40))
+        })
+        val chunkSize = 4096
+        var offset = 0
+        var seq = 0
+        while (offset < rgb565.size) {
+            val len = minOf(chunkSize, rgb565.size - offset)
+            val isLast = (offset + len >= rgb565.size)
+            val frame = ByteArray(4 + len)
+            frame[0] = 0x03 // RGB565 artwork downlink
+            frame[1] = if (isLast) 0x01 else 0x00
+            frame[2] = (seq and 0xFF).toByte()
+            frame[3] = ((seq shr 8) and 0xFF).toByte()
+            System.arraycopy(rgb565, offset, frame, 4, len)
+            ws.send(frame.toByteString(0, frame.size))
+            offset += len
+            seq++
+            delay(8)
+        }
+        sendJson(JSONObject().apply { put("type", "img_end") })
     }
 
     fun sendTtsCancel() {

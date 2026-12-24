@@ -222,11 +222,28 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
             _activityStatus.value = "思考中..."
             linkClient.sendState("thinking", "思考中...")
 
-            val llmRes = aiEngine.chatWithTools(userText, historyBefore, cfg) { tool, status, summary ->
-                _activityStatus.value = summary
-                linkClient.sendToolStatus(tool, status, summary)
-                if (status != "running") {
-                    memory.addToolLog(tool, summary, cfg.maxHistoryTurns)
+            val llmRes = aiEngine.chatWithTools(userText, historyBefore, cfg) { tool, status, summary, artwork ->
+                if (summary.isNotBlank()) {
+                    _activityStatus.value = summary
+                    linkClient.sendToolStatus(tool, status, summary)
+                }
+                if (status == "running") {
+                    if (cfg.voiceNarrateTools && summary.isNotBlank() && linkClient.isConnected()) {
+                        val audio = aiEngine.synthesizeFastLocalNarration(summary, cfg)
+                        if (audio != null && audio.pcm16Mono.isNotEmpty()) {
+                            streamAudioAndTextSynced(summary, audio.pcm16Mono, audio.sampleRate, keepTurn = true)
+                        }
+                    }
+                } else {
+                    memory.addToolLog(tool, summary, cfg.maxHistoryTurns, artwork?.localPngPath)
+                    if (artwork != null && linkClient.isConnected()) {
+                        linkClient.sendArtworkRgb565(
+                            artwork.esp32Rgb565,
+                            artwork.previewWidth,
+                            artwork.previewHeight,
+                            artwork.title
+                        )
+                    }
                 }
             }
 
@@ -250,20 +267,25 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
             val audio = aiEngine.synthesizeSpeechPcm16k(reply, cfg)
             if (audio == null || audio.pcm16Mono.isEmpty()) {
                 linkClient.sendTtsStart(16000, reply)
-                linkClient.sendTtsEnd("happy", "手机已连")
+                linkClient.sendTtsEnd("happy", "手机已连", keepTurn = false)
                 _activityStatus.value = "已发送文本回复"
                 return
             }
 
-            streamAudioAndTextSynced(reply, audio.pcm16Mono, audio.sampleRate)
+            streamAudioAndTextSynced(reply, audio.pcm16Mono, audio.sampleRate, keepTurn = false)
             _activityStatus.value = "待机中"
         } catch (_: CancellationException) {
             linkClient.sendTtsCancel()
         }
     }
 
-    private suspend fun streamAudioAndTextSynced(reply: String, pcm: ByteArray, sampleRate: Int) {
-        _activityStatus.value = "播报中..."
+    private suspend fun streamAudioAndTextSynced(
+        reply: String,
+        pcm: ByteArray,
+        sampleRate: Int,
+        keepTurn: Boolean = false
+    ) {
+        _activityStatus.value = if (keepTurn) reply else "播报中..."
         linkClient.sendTtsStart(sampleRate)
 
         val chunkBytes = 2048 // 64 ms @ 16 kHz 16-bit mono
@@ -302,6 +324,14 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
         if (charCursor < chars.size) {
             linkClient.sendTextDelta(String(chars, charCursor, chars.size - charCursor))
         }
-        linkClient.sendTtsEnd("happy", "手机已连")
+        if (keepTurn) {
+            // Brief settle so ESP32 finishes speaking progress before next step runs
+            val totalAudioMs = (pcm.size / bytesPerMs).toLong()
+            val remainMs = (totalAudioMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 1200L)
+            if (remainMs > 0) delay(remainMs)
+            linkClient.sendTtsEnd("thinking", "执行中...", keepTurn = true)
+        } else {
+            linkClient.sendTtsEnd("happy", "手机已连", keepTurn = false)
+        }
     }
 }
