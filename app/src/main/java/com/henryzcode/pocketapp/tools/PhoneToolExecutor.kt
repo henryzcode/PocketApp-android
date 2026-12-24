@@ -51,7 +51,7 @@ class PhoneToolExecutor(private val context: Context) {
 
     private val speakParam = Pair(
         "string",
-        "可选极简口头说明（≤12字，格式如'点了发送，发消息'/'开了微信，找张三'，禁止说'正在点击按键'；连续步骤大多留空避免烦人）"
+        "可选极简口头说明（≤12字，格式如'点了张三，进聊天'/'点了发送，发消息'，禁止说'正在点击按键'；连续步骤大多留空避免烦人）"
     )
 
     fun toolDefinitionsJson(): JSONArray {
@@ -77,17 +77,17 @@ class PhoneToolExecutor(private val context: Context) {
         ))
         arr.put(toolDef(
             "get_screen_elements",
-            "快速静默读取当前屏幕（返回紧凑列表：I=输入框 B=按钮 T=文本，带编号[idx]、id和坐标）。找输入框或判断按哪个键前调用，此步骤严禁播报。",
+            "快速静默读取当前屏幕可见元素（I=输入框 B=可点条目/按钮 T=文本，带[idx]、id和坐标）。若目标已在屏幕上，立刻用 click_element 直接点击，不要绕路点搜索框。此步骤严禁播报。",
             emptyMap(),
             emptyList()
         ))
         arr.put(toolDef(
             "click_element",
-            "点击屏幕上的目标按钮或条目。优先传编号 idx，也可传 res_id 或 text。",
+            "精准点击屏幕上的按钮、列表条目或文本（支持直接点 B 或 T）。强烈建议同时传 idx 和对应 text（系统会自动校验防误点），也可单传 idx、res_id 或 text。",
             mapOf(
                 "idx" to Pair("integer", "可选：get_screen_elements 返回的元素编号 idx"),
                 "res_id" to Pair("string", "可选：按钮资源 ID 关键词"),
-                "text" to Pair("string", "可选：按钮可见文字或描述"),
+                "text" to Pair("string", "可选：目标元素的可见文字或描述（与 idx 同传可自动防误点）"),
                 "speak" to speakParam
             ),
             emptyList()
@@ -251,11 +251,19 @@ class PhoneToolExecutor(private val context: Context) {
         return when (name) {
             "read_notifications" -> readNotifications(args.optString("app_filter", ""), args.optInt("limit", 15))
             "reply_notification" -> replyNotification(args.optString("target"), args.optString("reply_text"))
-            "open_app" -> openApp(args.optString("app_name"))
+            "open_app" -> openApp(args.optString("app_name")).also {
+                if (it.ok) kotlinx.coroutines.delay(550)
+            }
             "get_screen_elements" -> getScreenElements()
-            "click_element" -> clickElement(args)
-            "click_xy" -> clickXy(args.optInt("x", -1), args.optInt("y", -1))
-            "swipe_screen" -> swipeScreen(args.optString("direction", "up"))
+            "click_element" -> clickElement(args).also {
+                if (it.ok) kotlinx.coroutines.delay(220)
+            }
+            "click_xy" -> clickXy(args.optInt("x", -1), args.optInt("y", -1)).also {
+                if (it.ok) kotlinx.coroutines.delay(220)
+            }
+            "swipe_screen" -> swipeScreen(args.optString("direction", "up")).also {
+                if (it.ok) kotlinx.coroutines.delay(280)
+            }
             "input_text" -> inputText(args)
             "press_navigation" -> pressNavigation(args.optString("action", "back"))
             "wait_ms" -> {
@@ -388,22 +396,37 @@ class PhoneToolExecutor(private val context: Context) {
     private fun clickElement(args: JSONObject): ToolResult {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
-        if (args.has("idx") && !args.isNull("idx")) {
-            val idx = args.optInt("idx", -1)
-            if (idx >= 0) {
-                val (ok, msg) = svc.clickByIndex(idx)
-                return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+        val hasIdx = args.has("idx") && !args.isNull("idx")
+        val idx = if (hasIdx) args.optInt("idx", -1) else -1
+        val resId = args.optString("res_id").trim()
+        val text = args.optString("text").trim()
+
+        // Cross-check idx against expected text to prevent off-by-one LLM misclicks
+        if (idx >= 0 && text.isNotEmpty() && !svc.snapshotElementMatchesText(idx, text)) {
+            val (tOk, tMsg) = svc.clickByText(text)
+            if (tOk) {
+                val calMsg = "已校准并$tMsg"
+                return ToolResult(true, calMsg, JSONObject().put("ok", true).put("message", calMsg).toString())
             }
         }
-        val resId = args.optString("res_id").trim()
-        if (resId.isNotEmpty()) {
-            val ok = svc.clickByResId(resId)
-            if (ok) return ToolResult(true, "已点击按钮($resId)", "{\"ok\":true}")
+
+        if (idx >= 0) {
+            val (ok, msg) = svc.clickByIndex(idx)
+            if (ok) {
+                return ToolResult(true, msg, JSONObject().put("ok", true).put("message", msg).toString())
+            }
+            // Fall through to resId / text if idx became stale
         }
-        val text = args.optString("text").trim()
+        if (resId.isNotEmpty()) {
+            val (ok, msg) = svc.clickByResId(resId)
+            if (ok) return ToolResult(true, msg, JSONObject().put("ok", true).put("message", msg).toString())
+        }
         if (text.isNotEmpty()) {
-            val ok = svc.clickByText(text)
-            return ToolResult(ok, if (ok) "已点击「$text」" else "未找到「$text」", "{\"ok\":$ok}")
+            val (ok, msg) = svc.clickByText(text)
+            return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+        }
+        if (idx >= 0) {
+            return ToolResult(false, "编号 $idx 无效或已失效，请重新读屏", "{\"ok\":false,\"error\":\"stale idx\"}")
         }
         return ToolResult(false, "未提供 idx、res_id 或 text", "{\"error\":\"missing target\"}")
     }
@@ -419,9 +442,9 @@ class PhoneToolExecutor(private val context: Context) {
     private fun swipeScreen(direction: String): ToolResult {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
-        val dm = context.resources.displayMetrics
-        val w = dm.widthPixels.toFloat()
-        val h = dm.heightPixels.toFloat()
+        val (sw, sh) = svc.getScreenSize()
+        val w = sw.toFloat()
+        val h = sh.toFloat()
         val ok = when (direction.lowercase()) {
             "up" -> svc.swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f)
             "down" -> svc.swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f)

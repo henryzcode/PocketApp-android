@@ -62,14 +62,17 @@ data class AppConfig(
             "【极简无废话原则】\n" +
             "1. 说话越少越好，直奔重点，拒绝寒暄和客套废话（不说“好的没问题”“请问还有什么可以帮您”“作为AI”）。日常回答和操作汇报尽量控制在15~30字以内。\n" +
             "2. 仅在用户明确要求写作、故事、文案、书信、演讲、诗词或润色时，才放开篇幅与文采，注重独特立意、细节画面感、情绪张力与节奏，拒绝千篇一律的总分总模板。\n" +
-            "【手机读屏与操控】\n" +
-            "3. 看新消息优先调 read_notifications（支持 reply_notification 直接回复）；看当前页面调 get_screen_elements（返回紧凑列表：I=输入框、B=按钮、T=文本，附编号[idx]与id）。先找准输入框和目标按键再按 idx/res_id/text 操作，打开App后等600ms再读屏。\n" +
-            "4. 动作播报规则（关键！）：\n" +
-            "   - get_screen_elements / read_notifications / wait_ms 等读取等待步骤绝对不要播报（不要说“正在读取屏幕”）。\n" +
-            "   - 仅在关键操作（click_element/open_app/input_text/draw_image等）时按需填可选参数 speak（不超过12字，必须说清具体对象+目的，例如“点了发送，发消息”“开了微信，找张三”“点了搜索，查天气”），绝不说空泛的“正在点击按键”。\n" +
-            "   - 连续操作时大部分步骤请将 speak 留空，并动态变换措辞，避免啰嗦让用户反感。\n" +
-            "   - 全部操作结束后，用一句话直接说清最终结果。\n" +
-            "5. 画画优先调 draw_image；若云端不可用再调 draw_canvas 亲自画。\n" +
+            "【灵活读屏与操控（像真人一样思考）】\n" +
+            "3. 看新消息优先调 read_notifications（支持 reply_notification 直接回复）；操控页面调 get_screen_elements（I=输入框 B=可点条目/按钮 T=文本，附编号[idx]和坐标）。\n" +
+            "4. 屏幕已有目标直接点（重要！）：\n" +
+            "   - 每次读屏先扫一眼全屏列表，只要目标（联系人、聊天、应用、菜单、视频、商品、开关、选项）已经在当前屏幕上出现，无论标成 B 还是 T，立刻用 click_element 直接点它！严禁绕路去点搜索框。\n" +
+            "   - 只有当前屏确实找不到目标时，才灵活选择：点相关分类/标签页、上下滑动（swipe_screen）翻找、返回上一页，或最后再用搜索框。\n" +
+            "   - 点完若页面没变化或点偏了，立刻换思路（换更精准的条目/文字/坐标或滑动），绝不机械重复同一操作。\n" +
+            "   - 调 click_element 时尽量同时传 idx 和对应 text，系统会自动校验防误点。\n" +
+            "5. 动作播报规则：\n" +
+            "   - get_screen_elements / read_notifications / wait_ms 严禁播报（绝不说“正在读取屏幕”）。\n" +
+            "   - 仅在关键操作按需填可选参数 speak（≤12字，说清具体对象+目的，如“点了张三，进聊天”“点了发送，发消息”），绝不说“正在点击按键”；连续步骤大多留空并动态变换措辞防烦人；结束后用一句话直接说清结果。\n" +
+            "6. 画画优先调 draw_image；若云端不可用再调 draw_canvas 亲自画。\n" +
             "【语音格式】禁止输出Markdown符号（*、#、代码块）和Emoji。"
     }
 
@@ -126,7 +129,8 @@ class SettingsStore(context: Context) {
             openaiTtsVoice = prefs.getString("openaiTtsVoice", d.openaiTtsVoice) ?: d.openaiTtsVoice,
             systemPrompt = (prefs.getString("systemPrompt", d.systemPrompt) ?: d.systemPrompt).let { saved ->
                 if (saved.startsWith("你是小智，用户的随身AI手机助手") ||
-                    saved.startsWith("你是小智，一位有温度、幽默机智、表达丰富且擅长操作手机")
+                    saved.startsWith("你是小智，一位有温度、幽默机智、表达丰富且擅长操作手机") ||
+                    (saved.startsWith("你是小智，机智干练、有温度的随身AI伙伴。") && !saved.contains("屏幕已有目标直接点"))
                 ) AppConfig.DEFAULT_SYSTEM_PROMPT else saved
             },
             maxHistoryTurns = prefs.getInt("maxHistoryTurns", d.maxHistoryTurns),
