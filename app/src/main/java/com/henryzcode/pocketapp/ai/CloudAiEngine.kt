@@ -8,6 +8,7 @@ import com.henryzcode.pocketapp.tools.CanvasPainter
 import com.henryzcode.pocketapp.tools.PhoneToolExecutor
 import com.henryzcode.pocketapp.tools.RenderedArtwork
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -17,13 +18,25 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class LlmTurnResult(
     val replyText: String,
     val toolsUsed: List<String> = emptyList()
 )
+
+private data class LlmEndpoint(
+    val provider: String, // "volcengine", "gemini", "openai"
+    val url: String,
+    val apiKey: String,
+    val model: String
+) {
+    val key: String get() = "$provider:$model"
+    val isGemini: Boolean get() = provider == "gemini"
+}
 
 class CloudAiEngine(
     private val context: Context,
@@ -36,6 +49,9 @@ class CloudAiEngine(
         .build()
 
     private val systemTts = SystemTtsSynthesizer(context)
+    private val endpointCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var lastLlmCallMs: Long = 0L
 
     fun shutdown() {
         systemTts.shutdown()
@@ -52,15 +68,32 @@ class CloudAiEngine(
                 else -> cfg.hasVolcSpeech()
             }
             if (useVolc && cfg.hasVolcSpeech()) {
-                val r = transcribeVolcengine(wav, cfg)
+                var r = transcribeVolcengine(wav, cfg)
                 if (r.isSuccess) return@withContext r
+                if (r.exceptionOrNull()?.message?.let { it.contains("429") || it.contains("503") } == true) {
+                    delay(1000)
+                    r = transcribeVolcengine(wav, cfg)
+                    if (r.isSuccess) return@withContext r
+                }
                 if (cfg.hasGroq() || cfg.hasOpenAi()) {
-                    return@withContext transcribeWhisper(wav, cfg)
+                    val alt = transcribeWhisper(wav, cfg)
+                    if (alt.isSuccess) return@withContext alt
                 }
                 return@withContext r
             }
             if (cfg.hasGroq() || cfg.hasOpenAi()) {
-                return@withContext transcribeWhisper(wav, cfg)
+                var r = transcribeWhisper(wav, cfg)
+                if (r.isSuccess) return@withContext r
+                if (r.exceptionOrNull()?.message?.let { it.contains("429") || it.contains("503") } == true) {
+                    delay(1200)
+                    r = transcribeWhisper(wav, cfg)
+                    if (r.isSuccess) return@withContext r
+                }
+                if (cfg.hasVolcSpeech()) {
+                    val alt = transcribeVolcengine(wav, cfg)
+                    if (alt.isSuccess) return@withContext alt
+                }
+                return@withContext r
             }
             Result.failure(IllegalStateException("请先在手机 App 设置页配置火山引擎、Groq 或 OpenAI STT 密钥"))
         }
@@ -144,10 +177,11 @@ class CloudAiEngine(
         cfg: AppConfig,
         onToolEvent: suspend (tool: String, status: String, statusLabel: String, spoken: String, artwork: RenderedArtwork?) -> Unit
     ): Result<LlmTurnResult> = withContext(Dispatchers.IO) {
-        val (url, apiKey, model) = resolveLlmEndpoint(cfg)
-            ?: return@withContext Result.failure(
+        if (resolveLlmCandidates(cfg).isEmpty()) {
+            return@withContext Result.failure(
                 IllegalStateException("请先在手机 App 设置页配置火山方舟 / Gemini / OpenAI 密钥")
             )
+        }
 
         toolExecutor.cloudImageGenerator = { prompt, title ->
             generateCloudImage(prompt, title, cfg)
@@ -177,29 +211,25 @@ class CloudAiEngine(
         try {
             for (round in 0 until 24) {
                 pruneOldScreenDumps(messages, keepLatest = 2)
-                val payload = JSONObject().apply {
-                    put("model", model)
-                    put("messages", messages)
-                    put("tools", tools)
-                    put("tool_choice", "auto")
-                    put("temperature", 0.7)
+                val candidates = resolveLlmCandidates(cfg)
+                if (round > 0) {
+                    val paceMs = if (candidates.firstOrNull()?.isGemini == true) 950L else 450L
+                    val elapsed = System.currentTimeMillis() - lastLlmCallMs
+                    if (elapsed in 0 until paceMs) {
+                        delay(paceMs - elapsed)
+                    }
                 }
 
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $apiKey")
-                    .header("Content-Type", "application/json")
-                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
-
-                val respJson = http.newCall(req).execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@withContext Result.failure(
-                            RuntimeException("LLM HTTP ${resp.code}: ${bodyStr.take(120)}")
-                        )
+                val respResult = callLlmWithFailover(
+                    messages = messages,
+                    tools = tools,
+                    candidates = candidates,
+                    onStatus = { note ->
+                        onToolEvent("llm_retry", "running", note, "", null)
                     }
-                    JSONObject(bodyStr)
+                )
+                val respJson = respResult.getOrElse { err ->
+                    return@withContext Result.failure(err)
                 }
 
                 val choice = respJson.optJSONArray("choices")?.optJSONObject(0)
@@ -271,6 +301,123 @@ class CloudAiEngine(
         }
     }
 
+    /**
+     * Calls LLM with automatic retry/backoff on transient 429/500/502/503/504 & network glitches,
+     * plus seamless failover to fallback Gemini models (e.g. 2.5-flash-lite) and backup providers.
+     */
+    private suspend fun callLlmWithFailover(
+        messages: JSONArray,
+        tools: JSONArray,
+        candidates: List<LlmEndpoint>,
+        onStatus: suspend (String) -> Unit
+    ): Result<JSONObject> {
+        var lastErr = "无可用大模型通道"
+        val multiCandidate = candidates.size > 1
+
+        for ((idx, ep) in candidates.withIndex()) {
+            val attempts = if (multiCandidate) 2 else 3
+            val safeMsgs = sanitizeMessagesForEndpoint(messages, ep.isGemini)
+
+            for (attempt in 0 until attempts) {
+                lastLlmCallMs = System.currentTimeMillis()
+                try {
+                    val payload = JSONObject().apply {
+                        put("model", ep.model)
+                        put("messages", safeMsgs)
+                        put("tools", tools)
+                        put("tool_choice", "auto")
+                        put("temperature", 0.7)
+                    }
+                    val req = Request.Builder()
+                        .url(ep.url)
+                        .header("Authorization", "Bearer ${ep.apiKey}")
+                        .header("Content-Type", "application/json")
+                        .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+
+                    val outcome = http.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val retryAfterSec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                        Triple(resp.code, bodyStr, retryAfterSec)
+                    }
+                    val (code, bodyStr, retryAfterSec) = outcome
+
+                    if (code in 200..299) {
+                        endpointCooldownUntilMs.remove(ep.key)
+                        return Result.success(JSONObject(bodyStr))
+                    }
+
+                    lastErr = "LLM HTTP $code (${ep.model}): ${bodyStr.take(120)}"
+                    val isRateLimit = (code == 429)
+                    val isServerBusy = (code == 500 || code == 502 || code == 503 || code == 504)
+
+                    if (isRateLimit || isServerBusy) {
+                        if (attempt + 1 < attempts) {
+                            val waitMs = when {
+                                retryAfterSec != null -> (retryAfterSec * 1000L).coerceIn(1200L, 7000L)
+                                isRateLimit -> 1800L * (attempt + 1)
+                                else -> 1200L * (attempt + 1)
+                            }
+                            onStatus(if (isRateLimit) "触发限流(429)，等待重试..." else "模型繁忙($code)，自动重试...")
+                            delay(waitMs)
+                            continue
+                        }
+                        // Cooldown this overloaded/rate-limited endpoint and fail over to next candidate
+                        val cooldownMs = if (isRateLimit) 45_000L else 20_000L
+                        endpointCooldownUntilMs[ep.key] = System.currentTimeMillis() + cooldownMs
+                        if (idx + 1 < candidates.size) {
+                            onStatus("主模型繁忙($code)，自动切换备用模型...")
+                        }
+                        break
+                    }
+
+                    // Non-retriable 4xx (e.g. model unavailable 404 on a fallback): cooldown & try next
+                    if (idx + 1 < candidates.size) {
+                        endpointCooldownUntilMs[ep.key] = System.currentTimeMillis() + 300_000L
+                        break
+                    }
+                    return Result.failure(RuntimeException(lastErr))
+                } catch (e: IOException) {
+                    lastErr = "网络波动 (${ep.model}): ${e.message ?: "连接中断"}"
+                    if (attempt + 1 < attempts) {
+                        onStatus("网络波动，自动重试...")
+                        delay(1200L)
+                    } else if (idx + 1 < candidates.size) {
+                        onStatus("切换备用通道继续...")
+                    }
+                } catch (e: Exception) {
+                    lastErr = e.message ?: "LLM 调用异常"
+                    if (idx + 1 >= candidates.size) return Result.failure(e)
+                    break
+                }
+            }
+        }
+        return Result.failure(RuntimeException(lastErr))
+    }
+
+    /** Strips Gemini-specific fields (like extra_content) before failing over to Volcengine/OpenAI mid-turn. */
+    private fun sanitizeMessagesForEndpoint(messages: JSONArray, isGemini: Boolean): JSONArray {
+        if (isGemini) return messages
+        val out = JSONArray()
+        for (i in 0 until messages.length()) {
+            val orig = messages.optJSONObject(i) ?: continue
+            val role = orig.optString("role")
+            if (role == "assistant") {
+                val clean = JSONObject().put("role", "assistant")
+                if (orig.has("content") && !orig.isNull("content")) {
+                    clean.put("content", orig.opt("content"))
+                } else {
+                    clean.put("content", "")
+                }
+                orig.optJSONArray("tool_calls")?.let { clean.put("tool_calls", it) }
+                out.put(clean)
+            } else {
+                out.put(orig)
+            }
+        }
+        return out
+    }
+
     private fun pruneOldScreenDumps(messages: JSONArray, keepLatest: Int = 2) {
         val screenIndices = ArrayList<Int>()
         for (i in 0 until messages.length()) {
@@ -313,24 +460,7 @@ class CloudAiEngine(
         question: String,
         cfg: AppConfig
     ): String = withContext(Dispatchers.IO) {
-        val candidates = ArrayList<Triple<String, String, String>>()
-        resolveLlmEndpoint(cfg)?.let { candidates.add(it) }
-        if (cfg.hasGemini()) {
-            val g = Triple(
-                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                cfg.geminiApiKey,
-                cfg.geminiModel
-            )
-            if (candidates.none { it.first == g.first && it.third == g.third }) candidates.add(g)
-        }
-        if (cfg.hasOpenAi()) {
-            val o = Triple(
-                "${cfg.openaiBaseUrl.trimEnd('/')}/chat/completions",
-                cfg.openaiApiKey,
-                cfg.openaiModel
-            )
-            if (candidates.none { it.first == o.first && it.third == o.third }) candidates.add(o)
-        }
+        val candidates = resolveLlmCandidates(cfg)
 
         val prompt =
             "这是手机当前实时截屏，真实屏幕分辨率为 ${screenW}x${screenH}（左上角为 0,0，右下角为 ${screenW},${screenH}）。\n" +
@@ -349,21 +479,25 @@ class CloudAiEngine(
             )
         }
 
-        for ((url, apiKey, model) in candidates) {
+        for (ep in candidates) {
             try {
                 val payload = JSONObject().apply {
-                    put("model", model)
+                    put("model", ep.model)
                     put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userContent)))
                     put("temperature", 0.2)
                     put("max_tokens", 320)
                 }
                 val req = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $apiKey")
+                    .url(ep.url)
+                    .header("Authorization", "Bearer ${ep.apiKey}")
                     .header("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 http.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 503) {
+                        endpointCooldownUntilMs[ep.key] = System.currentTimeMillis() + 20_000L
+                        return@use
+                    }
                     if (!resp.isSuccessful) return@use
                     val root = JSONObject(resp.body?.string().orEmpty())
                     val text = root.optJSONArray("choices")
@@ -378,7 +512,7 @@ class CloudAiEngine(
                 // Try next vision-capable provider
             }
         }
-        "ERROR:当前配置的文字模型不支持看图（可在设置页切换支持视觉的模型，如 doubao-seed-1-6 或配置 Gemini Key）。请继续用 get_screen_elements、滑动和 d=\"icon\" 按钮完成操作。"
+        "ERROR:当前配置的文字模型不支持看图或暂不可用（可在设置页切换支持视觉的模型，如 doubao-seed-1-6 或配置 Gemini Key）。请继续用 get_screen_elements、滑动和 d=\"icon\" 按钮完成操作。"
     }
 
     // ==================== 2.5 Cloud AI Image Generation (画画) ====================
@@ -495,26 +629,75 @@ class CloudAiEngine(
                 ?: synthesizeSpeechPcm16k(text, cfg)
         }
 
-    private fun resolveLlmEndpoint(cfg: AppConfig): Triple<String, String, String>? {
-        val pref = cfg.llmProvider
-        if ((pref == "volcengine" || pref == "auto") && cfg.hasVolcLlm()) {
-            return Triple(cfg.volcLlmUrl, cfg.volcLlmApiKey, cfg.volcLlmModel)
+    /**
+     * Builds an ordered failover list of LLM endpoints.
+     * - Honors the preferred provider first, then fails over to other configured providers.
+     * - For Gemini, includes same-key lighter/separate-capacity fallback models (2.5-flash-lite / 2.0-flash)
+     *   so transient 503 overload or 429 rate limits on gemini-2.5-flash recover seamlessly mid-task!
+     */
+    private fun resolveLlmCandidates(cfg: AppConfig): List<LlmEndpoint> {
+        val raw = ArrayList<LlmEndpoint>()
+        val geminiUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+        fun addVolc() {
+            if (cfg.hasVolcLlm()) {
+                raw.add(LlmEndpoint("volcengine", cfg.volcLlmUrl, cfg.volcLlmApiKey, cfg.volcLlmModel))
+            }
         }
-        if ((pref == "gemini" || pref == "auto") && cfg.hasGemini()) {
-            return Triple(
-                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                cfg.geminiApiKey,
-                cfg.geminiModel
-            )
+        fun addGeminiPrimary() {
+            if (cfg.hasGemini()) {
+                raw.add(LlmEndpoint("gemini", geminiUrl, cfg.geminiApiKey, cfg.geminiModel))
+            }
         }
-        if ((pref == "openai" || pref == "auto") && cfg.hasOpenAi()) {
-            return Triple(
-                "${cfg.openaiBaseUrl.trimEnd('/')}/chat/completions",
-                cfg.openaiApiKey,
-                cfg.openaiModel
-            )
+        fun addGeminiFallbacks() {
+            if (cfg.hasGemini()) {
+                for (fb in listOf("gemini-2.5-flash-lite", "gemini-2.0-flash")) {
+                    if (!cfg.geminiModel.equals(fb, ignoreCase = true)) {
+                        raw.add(LlmEndpoint("gemini", geminiUrl, cfg.geminiApiKey, fb))
+                    }
+                }
+            }
         }
-        return null
+        fun addOpenAi() {
+            if (cfg.hasOpenAi()) {
+                raw.add(LlmEndpoint("openai", "${cfg.openaiBaseUrl.trimEnd('/')}/chat/completions", cfg.openaiApiKey, cfg.openaiModel))
+            }
+        }
+
+        when (cfg.llmProvider) {
+            "gemini" -> {
+                addGeminiPrimary()
+                addGeminiFallbacks()
+                addVolc()
+                addOpenAi()
+            }
+            "openai" -> {
+                addOpenAi()
+                addVolc()
+                addGeminiPrimary()
+                addGeminiFallbacks()
+            }
+            "volcengine" -> {
+                addVolc()
+                addGeminiPrimary()
+                addOpenAi()
+                addGeminiFallbacks()
+            }
+            else -> { // "auto"
+                addVolc()
+                addGeminiPrimary()
+                addOpenAi()
+                addGeminiFallbacks()
+            }
+        }
+
+        val dedup = raw.distinctBy { it.key }
+        val now = System.currentTimeMillis()
+        val ready = dedup.filter { (endpointCooldownUntilMs[it.key] ?: 0L) <= now }
+        val cooling = dedup
+            .filter { (endpointCooldownUntilMs[it.key] ?: 0L) > now }
+            .sortedBy { endpointCooldownUntilMs[it.key] ?: 0L }
+        return ready + cooling
     }
 
     // ==================== 3. Text-to-Speech (TTS -> 16 kHz PCM) ====================
