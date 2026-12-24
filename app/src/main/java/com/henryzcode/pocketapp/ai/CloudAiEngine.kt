@@ -142,7 +142,7 @@ class CloudAiEngine(
         userText: String,
         history: List<ChatEntry>,
         cfg: AppConfig,
-        onToolEvent: suspend (tool: String, status: String, summary: String, artwork: RenderedArtwork?) -> Unit
+        onToolEvent: suspend (tool: String, status: String, statusLabel: String, spoken: String, artwork: RenderedArtwork?) -> Unit
     ): Result<LlmTurnResult> = withContext(Dispatchers.IO) {
         val (url, apiKey, model) = resolveLlmEndpoint(cfg)
             ?: return@withContext Result.failure(
@@ -206,11 +206,19 @@ class CloudAiEngine(
                         val fnName = fn.optString("name")
                         val fnArgs = fn.optString("arguments", "{}")
 
-                        val narration = toolExecutor.describeToolAction(fnName, fnArgs)
-                        onToolEvent(fnName, "running", narration, null)
+                        val label = toolExecutor.statusBarLabel(fnName, fnArgs)
+                        val spoken = toolExecutor.extractSpokenNarration(fnName, fnArgs)
+                        val isSlowArt = (fnName == "draw_image" || fnName == "draw_canvas")
+                        onToolEvent(fnName, "running", label, if (isSlowArt) spoken else "", null)
                         val result = toolExecutor.execute(fnName, fnArgs)
                         toolsUsed.add("$fnName: ${result.summary}")
-                        onToolEvent(fnName, if (result.ok) "done" else "error", result.summary, result.artwork)
+                        onToolEvent(
+                            fnName,
+                            if (result.ok) "done" else "error",
+                            result.summary,
+                            if (!isSlowArt && result.ok) spoken else "",
+                            result.artwork
+                        )
 
                         messages.put(JSONObject().apply {
                             put("role", "tool")

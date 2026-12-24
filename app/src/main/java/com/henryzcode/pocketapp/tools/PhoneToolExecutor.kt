@@ -49,181 +49,200 @@ class PhoneToolExecutor(private val context: Context) {
         "chrome" to "com.android.chrome"
     )
 
+    private val speakParam = Pair(
+        "string",
+        "可选极简口头说明（≤12字，格式如'点了发送，发消息'/'开了微信，找张三'，禁止说'正在点击按键'；连续步骤大多留空避免烦人）"
+    )
+
     fun toolDefinitionsJson(): JSONArray {
         val arr = JSONArray()
         arr.put(toolDef(
             "read_notifications",
-            "读取手机通知栏和近期收到的消息（如微信、QQ、短信、钉钉等），返回发送者、消息内容、时间以及是否支持快捷回复。",
+            "静默读取手机通知栏和近期收到的消息（微信/QQ/短信等），返回发送者、内容、时间和是否支持直接回复。",
             mapOf(
-                "app_filter" to Pair("string", "可选：按应用名或联系人过滤，例如 微信、短信、张三"),
+                "app_filter" to Pair("string", "可选：按应用名或联系人过滤"),
                 "limit" to Pair("integer", "可选：最多返回条数，默认 15")
             ),
             emptyList()
         ))
         arr.put(toolDef(
             "reply_notification",
-            "通过通知栏快捷回复入口直接回复某条消息（无需切换界面，适合微信/短信/QQ等支持直接回复的通知）。",
+            "通过通知栏直接回复某条消息（无需切换界面）。",
             mapOf(
                 "target" to Pair("string", "通知的 key、发送者姓名或应用名"),
-                "reply_text" to Pair("string", "要发送的回复内容")
+                "reply_text" to Pair("string", "要发送的回复内容"),
+                "speak" to speakParam
             ),
             listOf("target", "reply_text")
         ))
         arr.put(toolDef(
             "get_screen_elements",
-            "深度读取当前手机屏幕上的所有可见元素（含消息文字、输入框 type=input、按钮 type=button、编号 idx、资源ID resId、提示词 hint 和中心坐标 x/y）。找输入框、看屏幕消息或判断按哪个键前务必先调用。",
+            "快速静默读取当前屏幕（返回紧凑列表：I=输入框 B=按钮 T=文本，带编号[idx]、id和坐标）。找输入框或判断按哪个键前调用，此步骤严禁播报。",
             emptyMap(),
             emptyList()
         ))
         arr.put(toolDef(
             "click_element",
-            "精准点击屏幕上的目标按钮或条目。支持传编号 idx（最精准，适合无文字图标按钮）、资源ID res_id 或按钮文字 text。",
+            "点击屏幕上的目标按钮或条目。优先传编号 idx，也可传 res_id 或 text。",
             mapOf(
                 "idx" to Pair("integer", "可选：get_screen_elements 返回的元素编号 idx"),
-                "res_id" to Pair("string", "可选：按钮资源 ID 关键词，如 send、search、back"),
-                "text" to Pair("string", "可选：按钮上的可见文字或描述")
+                "res_id" to Pair("string", "可选：按钮资源 ID 关键词"),
+                "text" to Pair("string", "可选：按钮可见文字或描述"),
+                "speak" to speakParam
             ),
             emptyList()
         ))
         arr.put(toolDef(
             "input_text",
-            "向屏幕上的输入框填入文字。可指定 get_screen_elements 返回的输入框编号 idx 或提示词 target_hint，并可设 auto_send=true 自动点击发送/搜索键。",
+            "向屏幕输入框填入文字。可指定 idx 或 target_hint，设 auto_send=true 可输入后自动点发送/搜索。",
             mapOf(
-                "text" to Pair("string", "要输入的文字内容"),
-                "idx" to Pair("integer", "可选：输入框的 idx 编号"),
-                "target_hint" to Pair("string", "可选：输入框的提示词、文字或 resId"),
-                "auto_send" to Pair("boolean", "可选：输入完成后是否自动点击发送/搜索按钮，默认 false")
+                "text" to Pair("string", "要输入的文字"),
+                "idx" to Pair("integer", "可选：输入框 idx 编号"),
+                "target_hint" to Pair("string", "可选：输入框提示词或 resId"),
+                "auto_send" to Pair("boolean", "可选：输入后是否自动点发送/搜索，默认 false"),
+                "speak" to speakParam
             ),
             listOf("text")
         ))
         arr.put(toolDef(
             "click_xy",
-            "点击屏幕上指定的像素坐标 (x, y)。",
+            "点击指定像素坐标 (x, y)。",
             mapOf(
-                "x" to Pair("integer", "横坐标像素"),
-                "y" to Pair("integer", "纵坐标像素")
+                "x" to Pair("integer", "横坐标"),
+                "y" to Pair("integer", "纵坐标"),
+                "speak" to speakParam
             ),
             listOf("x", "y")
         ))
         arr.put(toolDef(
             "swipe_screen",
-            "在屏幕上滑动（up 上滑翻页 / down 下滑刷新 / left / right）。",
-            mapOf("direction" to Pair("string", "方向: up, down, left, right")),
+            "在屏幕上滑动（up / down / left / right）。",
+            mapOf(
+                "direction" to Pair("string", "方向: up, down, left, right"),
+                "speak" to speakParam
+            ),
             listOf("direction")
         ))
         arr.put(toolDef(
             "press_navigation",
-            "执行系统导航键：返回(back)、回桌面(home)、最近任务(recents)、下拉通知栏(notifications)。",
-            mapOf("action" to Pair("string", "back / home / recents / notifications")),
+            "系统导航键：back / home / recents / notifications。",
+            mapOf(
+                "action" to Pair("string", "back / home / recents / notifications"),
+                "speak" to speakParam
+            ),
             listOf("action")
         ))
         arr.put(toolDef(
             "open_app",
-            "打开手机上的指定应用（支持中文名如微信、高德地图、抖音、短信、设置，或英文包名）。",
-            mapOf("app_name" to Pair("string", "要打开的应用名称或包名")),
+            "打开手机应用（支持微信、高德地图、抖音、短信、设置等中文名或包名）。",
+            mapOf(
+                "app_name" to Pair("string", "应用名或包名"),
+                "speak" to speakParam
+            ),
             listOf("app_name")
         ))
         arr.put(toolDef(
             "wait_ms",
-            "等待若干毫秒（例如打开 App 后等 800~1200 毫秒让界面加载完成，再读取屏幕）。",
-            mapOf("ms" to Pair("integer", "等待毫秒数，范围 200~3000")),
+            "静默等待若干毫秒（例如打开 App 后等 600ms 加载再读屏）。",
+            mapOf("ms" to Pair("integer", "等待毫秒数，200~2000")),
             listOf("ms")
         ))
         arr.put(toolDef(
             "draw_image",
-            "使用云端 AI 绘画模型（火山引擎 Seedream / Gemini / OpenAI）生成精美高清画作，自动保存到手机相册并在小智屏幕展示。",
+            "使用云端 AI 绘画模型生成高清画作，自动存相册并投屏到小智屏幕。",
             mapOf(
-                "prompt" to Pair("string", "详细的画面描述提示词（含主体、构图、光影、画风）"),
-                "title" to Pair("string", "简短中文画作标题（8字以内）")
+                "prompt" to Pair("string", "画面描述提示词"),
+                "title" to Pair("string", "简短中文标题"),
+                "speak" to speakParam
             ),
             listOf("prompt", "title")
         ))
         arr.put(toolDef(
             "draw_canvas",
-            "使用内置 1024x1024 矢量画布亲自作画（零额外费用，云端绘画不可用时或画简笔画/插画/图标时调用）。画作自动保存相册并投屏到小智屏幕。",
+            "使用内置 1024x1024 矢量画布作画（云端不可用时调用），自动存相册并投屏小智屏幕。",
             mapOf(
                 "title" to Pair("string", "画作中文标题"),
-                "background" to Pair("string", "十六进制背景色，例如 #0F172A 或 #FFF8E7"),
-                "shapes" to Pair("array", "图形数组，每项为对象：type(circle/oval/rect/round_rect/line/arc/polygon/text), color(#RRGGBB), fill(bool), stroke_width, x, y, r, w, h, x1, y1, x2, y2, start_angle, sweep_angle, points([[x,y],...]), text, size")
+                "background" to Pair("string", "十六进制背景色，如 #0F172A"),
+                "shapes" to Pair("array", "图形数组：type(circle/oval/rect/round_rect/line/arc/polygon/text), color, fill, stroke_width, x, y, r, w, h, x1, y1, x2, y2, points, text, size"),
+                "speak" to speakParam
             ),
             listOf("title", "background", "shapes")
         ))
         arr.put(toolDef(
             "open_url",
-            "用手机浏览器或关联应用打开网址或链接。",
-            mapOf("url" to Pair("string", "完整 URL，如 https://www.baidu.com")),
+            "打开网址链接。",
+            mapOf("url" to Pair("string", "完整 URL"), "speak" to speakParam),
             listOf("url")
         ))
         arr.put(toolDef(
             "dial_phone",
-            "打开拨号盘并填入电话号码。",
-            mapOf("number" to Pair("string", "电话号码")),
+            "打开拨号盘并填入号码。",
+            mapOf("number" to Pair("string", "电话号码"), "speak" to speakParam),
             listOf("number")
         ))
         arr.put(toolDef(
             "set_volume",
-            "调节手机媒体音量（0~100 百分比，或 up/down/mute）。",
-            mapOf("level" to Pair("string", "0-100 数字，或 up / down / mute")),
+            "调节媒体音量（0~100 或 up/down/mute）。",
+            mapOf("level" to Pair("string", "0-100 或 up/down/mute"), "speak" to speakParam),
             listOf("level")
         ))
         arr.put(toolDef(
             "set_alarm",
-            "在系统时钟中设置闹钟。",
+            "设置系统闹钟。",
             mapOf(
                 "hour" to Pair("integer", "小时 0-23"),
                 "minute" to Pair("integer", "分钟 0-59"),
-                "label" to Pair("string", "可选：闹钟备注")
+                "label" to Pair("string", "可选：备注"),
+                "speak" to speakParam
             ),
             listOf("hour", "minute")
         ))
         return arr
     }
 
-    /** Human-friendly spoken Chinese narration announced before executing each tool. */
-    fun describeToolAction(name: String, argsJson: String): String {
+    /** Silent compact label for ESP32's status bar only (never spoken aloud). */
+    fun statusBarLabel(name: String, argsJson: String): String {
         val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
         return when (name) {
-            "read_notifications" -> {
-                val f = args.optString("app_filter").trim()
-                if (f.isNotEmpty()) "正在帮你查看${f}的新消息" else "正在帮你查看手机收到的消息"
-            }
-            "reply_notification" -> "正在直接回复${args.optString("target")}的消息"
-            "get_screen_elements" -> "正在读取当前手机屏幕上的内容和按键"
+            "get_screen_elements" -> "查看界面..."
+            "read_notifications" -> "查消息..."
+            "wait_ms" -> ""
+            "open_app" -> "打开${args.optString("app_name").take(6)}"
             "click_element" -> {
-                val t = args.optString("text").ifBlank { args.optString("res_id") }
-                if (t.isNotBlank()) "正在点击${t}" else "正在点击目标按键"
+                val lbl = args.optString("text").ifBlank {
+                    val idx = args.optInt("idx", -1)
+                    if (idx >= 0) PocketAccessibilityService.instance?.elementLabelByIndex(idx).orEmpty() else ""
+                }
+                if (lbl.isNotBlank()) "点击${lbl.take(6)}" else "点击中..."
             }
-            "click_xy" -> "正在点击屏幕指定位置"
-            "input_text" -> "正在往输入框填入文字"
-            "swipe_screen" -> when (args.optString("direction").lowercase()) {
-                "up" -> "正在向上滑动屏幕"
-                "down" -> "正在向下滑动屏幕"
-                "left" -> "正在向左滑动屏幕"
-                "right" -> "正在向右滑动屏幕"
-                else -> "正在滑动屏幕"
+            "input_text" -> "输入中..."
+            "draw_image", "draw_canvas" -> "画画中..."
+            else -> "执行中..."
+        }
+    }
+
+    /**
+     * Returns concise, LLM-authored spoken narration ("点了xx，目的") ONLY when appropriate.
+     * NEVER speaks on screen-reading, notification-checking, or waiting!
+     */
+    fun extractSpokenNarration(name: String, argsJson: String): String {
+        if (name == "get_screen_elements" || name == "wait_ms" || name == "read_notifications") {
+            return ""
+        }
+        val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
+        val llmSpeak = args.optString("speak").trim()
+        if (llmSpeak.isNotEmpty()) {
+            // Filter out robotic screen-reading phrases even if model accidentally emits one
+            if (llmSpeak.contains("读取屏幕") || llmSpeak.contains("查看屏幕")) return ""
+            return llmSpeak.take(20)
+        }
+        // Only long-running drawing gets a minimal fallback if LLM omitted speak
+        return when (name) {
+            "draw_image", "draw_canvas" -> {
+                val t = args.optString("title").trim()
+                if (t.isNotEmpty()) "开始画$t" else "开始画了"
             }
-            "press_navigation" -> when (args.optString("action").lowercase()) {
-                "back" -> "正在返回上一页"
-                "home" -> "正在回到手机桌面"
-                "recents" -> "正在打开最近任务"
-                "notifications" -> "正在下拉通知栏"
-                else -> "正在执行导航操作"
-            }
-            "open_app" -> "正在帮你打开${args.optString("app_name")}"
-            "wait_ms" -> "" // Silent brief wait
-            "draw_image" -> {
-                val title = args.optString("title").ifBlank { "画作" }
-                "好的，正在为你绘制${title}，请稍等一下"
-            }
-            "draw_canvas" -> {
-                val title = args.optString("title").ifBlank { "画作" }
-                "好的，正在用画板为你绘制${title}"
-            }
-            "open_url" -> "正在为你打开网页"
-            "dial_phone" -> "正在调起拨号盘"
-            "set_volume" -> "正在调整手机音量"
-            "set_alarm" -> "正在为你设置闹钟"
-            else -> "正在执行操作"
+            else -> ""
         }
     }
 

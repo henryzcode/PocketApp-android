@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class PocketOrchestrator private constructor(context: Context) : PocketLinkListener {
 
@@ -42,6 +44,9 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeTurnJob: Job? = null
+    private var narrationJob: Job? = null
+    private val ttsMutex = Mutex()
+    @Volatile private var lastNarrationMs: Long = 0L
 
     private val _activityStatus = MutableStateFlow("待机中")
     val activityStatus: StateFlow<String> = _activityStatus.asStateFlow()
@@ -68,6 +73,7 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
     }
 
     override fun onBargeIn(word: String) {
+        narrationJob?.cancel()
         activeTurnJob?.cancel()
         linkClient.sendTtsCancel()
         _activityStatus.value = "已打断，聆听中..."
@@ -222,20 +228,33 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
             _activityStatus.value = "思考中..."
             linkClient.sendState("thinking", "思考中...")
 
-            val llmRes = aiEngine.chatWithTools(userText, historyBefore, cfg) { tool, status, summary, artwork ->
-                if (summary.isNotBlank()) {
-                    _activityStatus.value = summary
-                    linkClient.sendToolStatus(tool, status, summary)
+            narrationJob?.cancel()
+            lastNarrationMs = 0L
+
+            val llmRes = aiEngine.chatWithTools(userText, historyBefore, cfg) { tool, status, statusLabel, spoken, artwork ->
+                if (statusLabel.isNotBlank()) {
+                    _activityStatus.value = statusLabel
+                    linkClient.sendToolStatus(tool, status, statusLabel)
                 }
-                if (status == "running") {
-                    if (cfg.voiceNarrateTools && summary.isNotBlank() && linkClient.isConnected()) {
-                        val audio = aiEngine.synthesizeFastLocalNarration(summary, cfg)
-                        if (audio != null && audio.pcm16Mono.isNotEmpty()) {
-                            streamAudioAndTextSynced(summary, audio.pcm16Mono, audio.sampleRate, keepTurn = true)
+
+                // Non-blocking, anti-spam throttled narration: NEVER stalls screen reading or next tool!
+                if (cfg.voiceNarrateTools && spoken.isNotBlank() && linkClient.isConnected()) {
+                    val nowMs = System.currentTimeMillis()
+                    if (!ttsMutex.isLocked && (nowMs - lastNarrationMs) >= 4500L) {
+                        lastNarrationMs = nowMs
+                        narrationJob = scope.launch {
+                            val audio = aiEngine.synthesizeFastLocalNarration(spoken, cfg)
+                            if (audio != null && audio.pcm16Mono.isNotEmpty()) {
+                                streamAudioAndTextSynced(spoken, audio.pcm16Mono, audio.sampleRate, keepTurn = true)
+                            }
                         }
                     }
-                } else {
-                    memory.addToolLog(tool, summary, cfg.maxHistoryTurns, artwork?.localPngPath)
+                }
+
+                if (status != "running") {
+                    if (tool != "get_screen_elements" && tool != "wait_ms") {
+                        memory.addToolLog(tool, statusLabel, cfg.maxHistoryTurns, artwork?.localPngPath)
+                    }
                     if (artwork != null && linkClient.isConnected()) {
                         linkClient.sendArtworkRgb565(
                             artwork.esp32Rgb565,
@@ -246,6 +265,9 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
                     }
                 }
             }
+
+            // Let any in-flight short progress narration finish cleanly before speaking the final result
+            narrationJob?.join()
 
             val reply = llmRes.getOrElse { err ->
                 val msg = err.message ?: "AI 请求失败"
@@ -275,6 +297,7 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
             streamAudioAndTextSynced(reply, audio.pcm16Mono, audio.sampleRate, keepTurn = false)
             _activityStatus.value = "待机中"
         } catch (_: CancellationException) {
+            narrationJob?.cancel()
             linkClient.sendTtsCancel()
         }
     }
@@ -284,7 +307,7 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
         pcm: ByteArray,
         sampleRate: Int,
         keepTurn: Boolean = false
-    ) {
+    ) = ttsMutex.withLock {
         _activityStatus.value = if (keepTurn) reply else "播报中..."
         linkClient.sendTtsStart(sampleRate)
 
@@ -297,7 +320,7 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
         val bytesPerMs = (sampleRate * 2) / 1000.0
 
         for (idx in 0 until totalChunks) {
-            if (!scope.isActive) return
+            if (!scope.isActive) return@withLock
             val offset = idx * chunkBytes
             val len = minOf(chunkBytes, pcm.size - offset)
             val isLast = (idx == totalChunks - 1)
@@ -325,7 +348,6 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
             linkClient.sendTextDelta(String(chars, charCursor, chars.size - charCursor))
         }
         if (keepTurn) {
-            // Brief settle so ESP32 finishes speaking progress before next step runs
             val totalAudioMs = (pcm.size / bytesPerMs).toLong()
             val remainMs = (totalAudioMs - (System.currentTimeMillis() - startMs)).coerceIn(0L, 1200L)
             if (remainMs > 0) delay(remainMs)
