@@ -2,13 +2,16 @@ package com.henryzcode.pocketapp.tools
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,9 +19,11 @@ import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 data class IndexedUiElement(
@@ -205,13 +210,15 @@ class PocketAccessibilityService : AccessibilityService() {
                 val merged = tryCollectLeafContainerLabels(node, vis, screenW, screenH)
                 if (merged != null) {
                     val resId = shortResId(node.viewIdResourceName)
+                    val isCompactIcon = vis.width() in 28..260 && vis.height() in 28..260
                     if (merged.isNotEmpty() ||
-                        (resId.isNotEmpty() && vis.width() < (screenW * 0.65f).toInt() && vis.height() < (screenH * 0.35f).toInt())
+                        (resId.isNotEmpty() && vis.width() < (screenW * 0.65f).toInt() && vis.height() < (screenH * 0.35f).toInt()) ||
+                        isCompactIcon
                     ) {
                         addElement(
                             type = "B",
                             text = merged,
-                            desc = "",
+                            desc = if (merged.isEmpty() && resId.isEmpty()) "icon" else "",
                             hint = "",
                             resId = resId,
                             vis = vis,
@@ -231,11 +238,14 @@ class PocketAccessibilityService : AccessibilityService() {
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val effectiveClickable = (selfClickable && !huge) || (clickableAncestor != null)
             val resId = if (selfClickable && !huge) shortResId(node.viewIdResourceName) else ""
+            val isUnlabeledIcon = selfClickable && !huge && !node.isScrollable && childCount == 0 &&
+                vis.width() in 28..260 && vis.height() in 28..260
 
             val useful = onScreen && (
                 text.isNotEmpty() ||
                     desc.isNotEmpty() ||
-                    (selfClickable && !huge && !node.isScrollable && childCount == 0 && resId.isNotEmpty())
+                    (selfClickable && !huge && !node.isScrollable && childCount == 0 && resId.isNotEmpty()) ||
+                    isUnlabeledIcon
                 )
 
             if (useful) {
@@ -250,7 +260,7 @@ class PocketAccessibilityService : AccessibilityService() {
                 addElement(
                     type = kind,
                     text = text,
-                    desc = desc,
+                    desc = if (desc.isEmpty() && text.isEmpty() && resId.isEmpty() && isUnlabeledIcon) "icon" else desc,
                     hint = "",
                     resId = resId,
                     vis = vis,
@@ -324,6 +334,72 @@ class PocketAccessibilityService : AccessibilityService() {
             sb.append(" (").append(e.centerX).append(',').append(e.centerY).append(")\n")
         }
         return sb.toString()
+    }
+
+    fun currentPackageName(): String {
+        return getActiveAppRoot()?.packageName?.toString().orEmpty()
+    }
+
+    /**
+     * Android 11+ real visual screenshot (no MediaProjection popup needed).
+     * Returns Triple(base64Jpeg, realScreenWidth, realScreenHeight) or null on failure / API < 30.
+     */
+    fun captureScreenJpegBase64(maxHeight: Int = 768): Triple<String, Int, Int>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+
+        val (screenW, screenH) = getScreenSize()
+        val latch = CountDownLatch(1)
+        val resultBmp = AtomicReference<Bitmap?>(null)
+
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hb = screenshot.hardwareBuffer
+                        try {
+                            val hw = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                            if (hw != null) {
+                                resultBmp.set(hw.copy(Bitmap.Config.ARGB_8888, false))
+                                hw.recycle()
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            runCatching { hb.close() }
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        latch.countDown()
+                    }
+                }
+            )
+        } catch (_: Exception) {
+            return null
+        }
+
+        latch.await(2500, TimeUnit.MILLISECONDS)
+        val bmp = resultBmp.get() ?: return null
+        return try {
+            val srcW = bmp.width.coerceAtLeast(1)
+            val srcH = bmp.height.coerceAtLeast(1)
+            val scale = if (srcH > maxHeight) maxHeight.toFloat() / srcH.toFloat() else 1f
+            val dstW = (srcW * scale).toInt().coerceAtLeast(1)
+            val dstH = (srcH * scale).toInt().coerceAtLeast(1)
+            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, dstW, dstH, true) else bmp
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 68, baos)
+            if (scaled !== bmp) scaled.recycle()
+            val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            Triple(b64, screenW, screenH)
+        } catch (_: Exception) {
+            null
+        } finally {
+            bmp.recycle()
+        }
     }
 
     fun elementLabelByIndex(idx: Int): String? {

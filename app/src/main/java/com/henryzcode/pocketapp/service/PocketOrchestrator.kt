@@ -3,6 +3,7 @@ package com.henryzcode.pocketapp.service
 import android.content.Context
 import com.henryzcode.pocketapp.ai.CloudAiEngine
 import com.henryzcode.pocketapp.config.SettingsStore
+import com.henryzcode.pocketapp.memory.AppKnowledgeStore
 import com.henryzcode.pocketapp.memory.ConversationMemory
 import com.henryzcode.pocketapp.protocol.EnvCrypto
 import com.henryzcode.pocketapp.protocol.LinkStatus
@@ -38,7 +39,8 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
 
     val settings = SettingsStore(context)
     val memory = ConversationMemory(context)
-    val toolExecutor = PhoneToolExecutor(context)
+    val appKnowledge = AppKnowledgeStore(context)
+    val toolExecutor = PhoneToolExecutor(context, appKnowledge)
     val aiEngine = CloudAiEngine(context, toolExecutor)
     val linkClient = PocketLinkClient(context, { settings.current() }, this)
 
@@ -191,6 +193,17 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
         }
     }
 
+    /** Launches an autonomous exploration turn so Xiaozhi learns any installed phone app. */
+    fun learnApp(appName: String) {
+        val target = appName.trim()
+        if (target.isEmpty()) return
+        sendManualText(
+            "请先打开并主动学习一下「$target」这款手机App：先看首页顶部栏、底部导航栏和核心入口，" +
+                "依次点进2到3个主要标签页了解功能分布（遇到无文字图标可调用 look_at_screen 识别），" +
+                "最后调用 save_app_knowledge 把布局、图标含义和常用操作路径保存下来，并用一句话告诉我你学会了什么。"
+        )
+    }
+
     private suspend fun handleVoiceTurn(pcm: ByteArray, sampleRate: Int) {
         val cfg = settings.current()
         try {
@@ -252,7 +265,11 @@ class PocketOrchestrator private constructor(context: Context) : PocketLinkListe
                 }
 
                 if (status != "running") {
-                    if (tool != "get_screen_elements" && tool != "wait_ms") {
+                    if (tool != "get_screen_elements" &&
+                        tool != "wait_ms" &&
+                        tool != "list_installed_apps" &&
+                        tool != "get_app_knowledge"
+                    ) {
                         memory.addToolLog(tool, statusLabel, cfg.maxHistoryTurns, artwork?.localPngPath)
                     }
                     if (artwork != null && linkClient.isConnected()) {

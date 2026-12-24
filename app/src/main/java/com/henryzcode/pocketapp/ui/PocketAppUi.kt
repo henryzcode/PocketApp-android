@@ -300,6 +300,8 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
     val scope = rememberCoroutineScope()
     val a11yEnabled by PocketAccessibilityService.isEnabled.collectAsState()
     val notifEnabled by PocketNotificationListener.isEnabled.collectAsState()
+    val learnedApps by orchestrator.appKnowledge.items.collectAsState()
+    var appToLearn by remember { mutableStateOf("") }
     var lastTestOutput by remember { mutableStateOf("尚未测试") }
 
     Column(
@@ -345,6 +347,90 @@ private fun ControlTab(orchestrator: PocketOrchestrator) {
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }) {
                     Text(if (notifEnabled) "管理通知读取权限" else "前往开启「PocketAI 消息通知读取服务」")
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("3. 让小智提前学习手机上的任何 App", fontWeight = FontWeight.Bold)
+                Text(
+                    "输入手机里任意 App 名称（或直接语音说「小智，学习一下小红书」），小智会自己打开探索界面、结合视觉识图记住按钮和路径，以后操作更快更准。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFCBD5E1)
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = appToLearn,
+                        onValueChange = { appToLearn = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("输入 App 名（如：微信、小红书、淘宝）") },
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = {
+                            val name = appToLearn.trim()
+                            if (name.isNotEmpty()) {
+                                orchestrator.learnApp(name)
+                                lastTestOutput = "已派出小智去学习「$name」，请等待小智自主探索并保存笔记"
+                                appToLearn = ""
+                            }
+                        }
+                    ) { Text("去学习") }
+                }
+                if (learnedApps.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "已学会的 App 笔记（${learnedApps.size} 个，打开时自动回忆）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFF34D399)
+                    )
+                    for (item in learnedApps) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.appName, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        item.summary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFCBD5E1)
+                                    )
+                                    if (item.tabsAndMenus.isNotBlank()) {
+                                        Text(
+                                            "导航/图标：${item.tabsAndMenus}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF94A3B8)
+                                        )
+                                    }
+                                    if (item.commonFlows.isNotBlank()) {
+                                        Text(
+                                            "路径：${item.commonFlows}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF94A3B8)
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = {
+                                    orchestrator.appKnowledge.delete(item.packageName.ifEmpty { item.appName })
+                                }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "删除笔记")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

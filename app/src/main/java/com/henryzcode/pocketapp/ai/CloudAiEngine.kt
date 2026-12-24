@@ -152,6 +152,9 @@ class CloudAiEngine(
         toolExecutor.cloudImageGenerator = { prompt, title ->
             generateCloudImage(prompt, title, cfg)
         }
+        toolExecutor.visualScreenAnalyzer = { b64, w, h, q ->
+            analyzeScreenScreenshot(b64, w, h, q, cfg)
+        }
 
         val messages = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
@@ -163,9 +166,17 @@ class CloudAiEngine(
 
         val tools = toolExecutor.toolDefinitionsJson()
         val toolsUsed = mutableListOf<String>()
+        val uiNavTools = setOf(
+            "open_app", "get_screen_elements", "look_at_screen",
+            "click_element", "click_xy", "swipe_screen", "input_text", "press_navigation"
+        )
+        var usedUiNav = false
+        var lastToolFailed = false
+        var nudgeCount = 0
 
         try {
-            for (round in 0 until 10) {
+            for (round in 0 until 24) {
+                pruneOldScreenDumps(messages, keepLatest = 2)
                 val payload = JSONObject().apply {
                     put("model", model)
                     put("messages", messages)
@@ -206,11 +217,14 @@ class CloudAiEngine(
                         val fnName = fn.optString("name")
                         val fnArgs = fn.optString("arguments", "{}")
 
+                        if (fnName in uiNavTools) usedUiNav = true
+
                         val label = toolExecutor.statusBarLabel(fnName, fnArgs)
                         val spoken = toolExecutor.extractSpokenNarration(fnName, fnArgs)
                         val isSlowArt = (fnName == "draw_image" || fnName == "draw_canvas")
                         onToolEvent(fnName, "running", label, if (isSlowArt) spoken else "", null)
                         val result = toolExecutor.execute(fnName, fnArgs)
+                        lastToolFailed = !result.ok
                         toolsUsed.add("$fnName: ${result.summary}")
                         onToolEvent(
                             fnName,
@@ -232,13 +246,139 @@ class CloudAiEngine(
 
                 val reply = msg.optString("content").trim()
                 if (reply.isNotEmpty()) {
+                    // Persistence guard: don't let Xiaozhi quit halfway just because one button wasn't found!
+                    if (usedUiNav && nudgeCount < 2 && round < 20 && isPrematureQuitReply(reply, lastToolFailed)) {
+                        nudgeCount++
+                        messages.put(msg)
+                        messages.put(
+                            JSONObject().put("role", "user").put(
+                                "content",
+                                "任务还没真正做完，不要因为一次找不到按键就停止！立刻换办法坚持做到底：" +
+                                    "1) 试试 swipe_screen 上下滑动找被遮挡的内容；" +
+                                    "2) 调用 look_at_screen 截屏看图，识别无文字图标或图片按钮的准确坐标后用 click_xy 点击；" +
+                                    "3) 重新 get_screen_elements 看看有没有同义词、d=\"icon\" 图标或其它菜单入口；" +
+                                    "4) 必要时按 back 返回换一条路径。继续执行直到完成！"
+                            )
+                        )
+                        continue
+                    }
                     return@withContext Result.success(LlmTurnResult(reply, toolsUsed))
                 }
             }
-            Result.success(LlmTurnResult("操作已完成。", toolsUsed))
+            Result.success(LlmTurnResult("已经尝试多步操作但暂未彻底完成，请告诉我当前界面或继续指挥。", toolsUsed))
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private fun pruneOldScreenDumps(messages: JSONArray, keepLatest: Int = 2) {
+        val screenIndices = ArrayList<Int>()
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i) ?: continue
+            if (m.optString("role") == "tool" && m.optString("name") == "get_screen_elements") {
+                screenIndices.add(i)
+            }
+        }
+        val dropCount = screenIndices.size - keepLatest
+        for (k in 0 until dropCount) {
+            val m = messages.optJSONObject(screenIndices[k]) ?: continue
+            val content = m.optString("content")
+            if (content.length > 120) {
+                val firstLine = content.lineSequence().firstOrNull().orEmpty()
+                m.put("content", "$firstLine (较早屏幕快照已省略)")
+            }
+        }
+    }
+
+    private fun isPrematureQuitReply(reply: String, lastToolFailed: Boolean): Boolean {
+        val genuineBlockers = listOf(
+            "密码", "支付", "付款", "转账", "验证码", "指纹", "人脸", "扫码",
+            "请先登录", "请先开启无障碍", "没有新消息", "暂无新消息", "无新消息"
+        )
+        if (genuineBlockers.any { reply.contains(it) }) return false
+        val quitSignals = listOf(
+            "找不到", "未找到", "没找到", "没有找到", "无法找到",
+            "请手动", "请自行", "你自己", "无法点击", "点击失败",
+            "没能找到", "未发现", "无法定位", "没看到"
+        )
+        return lastToolFailed || quitSignals.any { reply.contains(it) }
+    }
+
+    // ==================== 2.3 On-Demand Multimodal Screen Vision (看图识屏) ====================
+
+    suspend fun analyzeScreenScreenshot(
+        base64Jpeg: String,
+        screenW: Int,
+        screenH: Int,
+        question: String,
+        cfg: AppConfig
+    ): String = withContext(Dispatchers.IO) {
+        val candidates = ArrayList<Triple<String, String, String>>()
+        resolveLlmEndpoint(cfg)?.let { candidates.add(it) }
+        if (cfg.hasGemini()) {
+            val g = Triple(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                cfg.geminiApiKey,
+                cfg.geminiModel
+            )
+            if (candidates.none { it.first == g.first && it.third == g.third }) candidates.add(g)
+        }
+        if (cfg.hasOpenAi()) {
+            val o = Triple(
+                "${cfg.openaiBaseUrl.trimEnd('/')}/chat/completions",
+                cfg.openaiApiKey,
+                cfg.openaiModel
+            )
+            if (candidates.none { it.first == o.first && it.third == o.third }) candidates.add(o)
+        }
+
+        val prompt =
+            "这是手机当前实时截屏，真实屏幕分辨率为 ${screenW}x${screenH}（左上角为 0,0，右下角为 ${screenW},${screenH}）。\n" +
+                "请针对以下需求精准分析：$question\n" +
+                "要求：1) 用1句话说清当前是什么页面；" +
+                "2) 重点标出目标按钮、无文字图标或主要导航入口的位置，并直接换算成真实像素坐标 (x,y)；" +
+                "3) 总字数控制在180字内，纯文本不带Markdown。"
+
+        val userContent = JSONArray().apply {
+            put(JSONObject().put("type", "text").put("text", prompt))
+            put(
+                JSONObject().put("type", "image_url").put(
+                    "image_url",
+                    JSONObject().put("url", "data:image/jpeg;base64,$base64Jpeg")
+                )
+            )
+        }
+
+        for ((url, apiKey, model) in candidates) {
+            try {
+                val payload = JSONObject().apply {
+                    put("model", model)
+                    put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userContent)))
+                    put("temperature", 0.2)
+                    put("max_tokens", 320)
+                }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $apiKey")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val text = root.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                        .trim()
+                    if (text.isNotEmpty()) return@withContext text
+                }
+            } catch (_: Exception) {
+                // Try next vision-capable provider
+            }
+        }
+        "ERROR:当前配置的文字模型不支持看图（可在设置页切换支持视觉的模型，如 doubao-seed-1-6 或配置 Gemini Key）。请继续用 get_screen_elements、滑动和 d=\"icon\" 按钮完成操作。"
     }
 
     // ==================== 2.5 Cloud AI Image Generation (画画) ====================

@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.Settings
+import com.henryzcode.pocketapp.memory.AppKnowledgeStore
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -16,10 +17,16 @@ data class ToolResult(
     val artwork: RenderedArtwork? = null
 )
 
-class PhoneToolExecutor(private val context: Context) {
+class PhoneToolExecutor(
+    private val context: Context,
+    val appKnowledge: AppKnowledgeStore
+) {
 
     /** Optional hook injected by CloudAiEngine to invoke cloud image generation from draw_image. */
     var cloudImageGenerator: (suspend (prompt: String, title: String) -> RenderedArtwork?)? = null
+
+    /** Optional hook injected by CloudAiEngine to analyze real screen screenshots via Vision LLM. */
+    var visualScreenAnalyzer: (suspend (base64Jpeg: String, screenW: Int, screenH: Int, question: String) -> String)? = null
 
     private val commonAppPackages = mapOf(
         "微信" to "com.tencent.mm",
@@ -77,8 +84,44 @@ class PhoneToolExecutor(private val context: Context) {
         ))
         arr.put(toolDef(
             "get_screen_elements",
-            "快速静默读取当前屏幕可见元素（I=输入框 B=可点条目/按钮 T=文本，带[idx]、id和坐标）。若目标已在屏幕上，立刻用 click_element 直接点击，不要绕路点搜索框。此步骤严禁播报。",
+            "快速静默读取当前屏幕可见元素（I=输入框 B=可点条目/按钮/icon T=文本，带[idx]、id和坐标）。若目标已在屏幕上，立刻用 click_element 直接点击，不要绕路点搜索框。此步骤严禁播报。",
             emptyMap(),
+            emptyList()
+        ))
+        arr.put(toolDef(
+            "look_at_screen",
+            "【视觉截屏看图】截取真实手机画面并让视觉模型识别无文字图标、图片按钮、小程序/网页界面，并返回按钮含义及准确坐标 (x,y)。当 get_screen_elements 找不到按钮、遇到 icon 图标、或学习新 App 时调用！",
+            mapOf(
+                "question" to Pair("string", "想在画面中找什么按钮/图标或了解什么布局，例如'找右上角发布按钮坐标和底部图标含义'")
+            ),
+            listOf("question")
+        ))
+        arr.put(toolDef(
+            "list_installed_apps",
+            "静默列出手机上实际安装的可启动 App（附包名和[已学]标记），用于发现和学习任何手机应用。",
+            mapOf(
+                "query" to Pair("string", "可选：按关键词筛选应用名，留空返回全部常用应用")
+            ),
+            emptyList()
+        ))
+        arr.put(toolDef(
+            "save_app_knowledge",
+            "永久保存小智学习到的某个手机 App 界面结构、导航栏、图标含义和常用操作路径，以后打开该 App 会自动回忆。",
+            mapOf(
+                "app_name" to Pair("string", "应用中文名或常用名，如'小红书'、'微信'"),
+                "package_name" to Pair("string", "可选：包名，留空自动使用当前前台 App 包名"),
+                "summary" to Pair("string", "App 核心功能与首页整体布局简述"),
+                "tabs_and_menus" to Pair("string", "底部标签页、顶部栏按钮和常见无文字图标的位置与含义"),
+                "common_flows" to Pair("string", "常用功能怎么进去、关键按钮叫什么/在哪等实战技巧")
+            ),
+            listOf("app_name", "summary")
+        ))
+        arr.put(toolDef(
+            "get_app_knowledge",
+            "读取小智之前学习并记住的手机 App 指南（留空则列出所有已学习的 App）。",
+            mapOf(
+                "query" to Pair("string", "可选：应用名或包名")
+            ),
             emptyList()
         ))
         arr.put(toolDef(
@@ -205,7 +248,11 @@ class PhoneToolExecutor(private val context: Context) {
         val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
         return when (name) {
             "get_screen_elements" -> "查看界面..."
+            "look_at_screen" -> "视觉看屏..."
             "read_notifications" -> "查消息..."
+            "list_installed_apps" -> "查已装应用..."
+            "get_app_knowledge" -> "翻阅笔记..."
+            "save_app_knowledge" -> "记住${args.optString("app_name").take(6)}..."
             "wait_ms" -> ""
             "open_app" -> "打开${args.optString("app_name").take(6)}"
             "click_element" -> {
@@ -223,17 +270,24 @@ class PhoneToolExecutor(private val context: Context) {
 
     /**
      * Returns concise, LLM-authored spoken narration ("点了xx，目的") ONLY when appropriate.
-     * NEVER speaks on screen-reading, notification-checking, or waiting!
+     * NEVER speaks on screen-reading, visual inspection, knowledge lookup, notification-checking, or waiting!
      */
     fun extractSpokenNarration(name: String, argsJson: String): String {
-        if (name == "get_screen_elements" || name == "wait_ms" || name == "read_notifications") {
+        if (name == "get_screen_elements" ||
+            name == "look_at_screen" ||
+            name == "wait_ms" ||
+            name == "read_notifications" ||
+            name == "list_installed_apps" ||
+            name == "get_app_knowledge" ||
+            name == "save_app_knowledge"
+        ) {
             return ""
         }
         val args = runCatching { JSONObject(argsJson) }.getOrDefault(JSONObject())
         val llmSpeak = args.optString("speak").trim()
         if (llmSpeak.isNotEmpty()) {
             // Filter out robotic screen-reading phrases even if model accidentally emits one
-            if (llmSpeak.contains("读取屏幕") || llmSpeak.contains("查看屏幕")) return ""
+            if (llmSpeak.contains("读取屏幕") || llmSpeak.contains("查看屏幕") || llmSpeak.contains("正在截屏")) return ""
             return llmSpeak.take(20)
         }
         // Only long-running drawing gets a minimal fallback if LLM omitted speak
@@ -255,6 +309,10 @@ class PhoneToolExecutor(private val context: Context) {
                 if (it.ok) kotlinx.coroutines.delay(550)
             }
             "get_screen_elements" -> getScreenElements()
+            "look_at_screen" -> lookAtScreen(args.optString("question", "描述当前页面布局并标出关键按钮坐标"))
+            "list_installed_apps" -> listInstalledApps(args.optString("query", ""))
+            "save_app_knowledge" -> saveAppKnowledge(args)
+            "get_app_knowledge" -> getAppKnowledge(args.optString("query", ""))
             "click_element" -> clickElement(args).also {
                 if (it.ok) kotlinx.coroutines.delay(220)
             }
@@ -362,7 +420,12 @@ class PhoneToolExecutor(private val context: Context) {
         pm.getLaunchIntentForPackage(directPkg)?.let { intent ->
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            return ToolResult(true, "已打开 $query", "{\"ok\":true,\"package\":\"$directPkg\"}")
+            val note = appKnowledge.findByPackageOrName(directPkg)
+                ?: appKnowledge.findByPackageOrName(query)
+            val payload = JSONObject().put("ok", true).put("package", directPkg).apply {
+                if (note != null) put("learned_guide", appKnowledge.formatCompact(note))
+            }.toString()
+            return ToolResult(true, "已打开 $query", payload)
         }
 
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -380,17 +443,125 @@ class PhoneToolExecutor(private val context: Context) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(launch)
                 val label = matched.loadLabel(pm).toString()
-                return ToolResult(true, "已打开 $label", "{\"ok\":true,\"package\":\"$pkg\"}")
+                val note = appKnowledge.findByPackageOrName(pkg)
+                    ?: appKnowledge.findByPackageOrName(label)
+                val payload = JSONObject().put("ok", true).put("package", pkg).put("app", label).apply {
+                    if (note != null) put("learned_guide", appKnowledge.formatCompact(note))
+                }.toString()
+                return ToolResult(true, "已打开 $label", payload)
             }
         }
-        return ToolResult(false, "未找到应用 $query", "{\"error\":\"app not found: $query\"}")
+        return ToolResult(
+            false,
+            "未找到应用 $query",
+            "{\"error\":\"app not found: $query\",\"hint\":\"可调用 list_installed_apps 查手机里实际安装的应用准确名称\"}"
+        )
     }
 
     private fun getScreenElements(): ToolResult {
         val svc = PocketAccessibilityService.instance
             ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
-        val json = svc.dumpScreenElements()
-        return ToolResult(true, "已读取当前屏幕元素与消息", json)
+        var dump = svc.dumpScreenElements()
+        val pkg = svc.currentPackageName()
+        if (pkg.isNotEmpty()) {
+            val learned = appKnowledge.findByPackageOrName(pkg)
+            if (learned != null) {
+                dump = dump + appKnowledge.formatCompact(learned) + "\n"
+            }
+        }
+        return ToolResult(true, "已读取当前屏幕元素与消息", dump)
+    }
+
+    private suspend fun lookAtScreen(question: String): ToolResult {
+        val svc = PocketAccessibilityService.instance
+            ?: return ToolResult(false, "请先在手机开启无障碍服务", "{\"error\":\"accessibility service disabled\"}")
+        val analyzer = visualScreenAnalyzer
+            ?: return ToolResult(false, "视觉识别引擎未就绪", "{\"error\":\"visual analyzer unavailable\"}")
+        val shot = svc.captureScreenJpegBase64(maxHeight = 768)
+            ?: return ToolResult(
+                false,
+                "截屏失败（需 Android 11+ 且重启一次无障碍权限以生效）",
+                "{\"error\":\"screenshot_failed\",\"hint\":\"请继续用 get_screen_elements、滑动或点击 icon 坐标完成操作\"}"
+            )
+        val (b64, w, h) = shot
+        val answer = analyzer(b64, w, h, question)
+        return ToolResult(
+            ok = !answer.startsWith("ERROR:"),
+            summary = "已视觉识别当前画面",
+            payloadJson = JSONObject().apply {
+                put("ok", !answer.startsWith("ERROR:"))
+                put("screen", "${w}x${h}")
+                put("visual_analysis", answer.removePrefix("ERROR:"))
+            }.toString()
+        )
+    }
+
+    private fun listInstalledApps(query: String): ToolResult {
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(mainIntent, 0)
+            .map { info ->
+                val label = info.loadLabel(pm).toString().trim()
+                val pkg = info.activityInfo.packageName
+                Pair(label, pkg)
+            }
+            .distinctBy { it.second }
+            .filter { (label, pkg) ->
+                query.isBlank() || label.contains(query, true) || pkg.contains(query, true)
+            }
+            .sortedBy { it.first.lowercase() }
+
+        val sb = StringBuilder(apps.size * 28 + 48)
+        sb.append("共找到 ").append(apps.size).append(" 个可启动 App：\n")
+        for ((label, pkg) in apps.take(80)) {
+            val tag = if (appKnowledge.hasLearned(pkg, label)) "[已学] " else ""
+            sb.append(tag).append(label).append(" (").append(pkg).append(")\n")
+        }
+        return ToolResult(true, "已列出 ${apps.size} 个手机应用", sb.toString())
+    }
+
+    private fun saveAppKnowledge(args: JSONObject): ToolResult {
+        val appName = args.optString("app_name").trim()
+        val summary = args.optString("summary").trim()
+        if (appName.isEmpty() || summary.isEmpty()) {
+            return ToolResult(false, "缺少 app_name 或 summary", "{\"error\":\"missing app_name or summary\"}")
+        }
+        var pkg = args.optString("package_name").trim()
+        if (pkg.isEmpty()) {
+            val fgPkg = PocketAccessibilityService.instance?.currentPackageName().orEmpty()
+            pkg = if (fgPkg.isNotEmpty() && fgPkg != context.packageName) {
+                fgPkg
+            } else {
+                commonAppPackages[appName.lowercase()].orEmpty()
+            }
+        }
+        val saved = appKnowledge.save(
+            appName = appName,
+            packageName = pkg,
+            summary = summary,
+            tabsAndMenus = args.optString("tabs_and_menus"),
+            commonFlows = args.optString("common_flows")
+        )
+        return ToolResult(
+            true,
+            "已学会并保存「${saved.appName}」的使用笔记",
+            JSONObject().put("ok", true).put("saved", appKnowledge.formatCompact(saved)).toString()
+        )
+    }
+
+    private fun getAppKnowledge(query: String): ToolResult {
+        val q = query.trim()
+        if (q.isNotEmpty()) {
+            val found = appKnowledge.findByPackageOrName(q)
+                ?: return ToolResult(true, "尚未学习「$q」", "{\"learned\":false,\"message\":\"尚未学习该App，可直接打开探索并用 save_app_knowledge 记录\"}")
+            return ToolResult(true, "已回忆「${found.appName}」笔记", appKnowledge.formatCompact(found))
+        }
+        val all = appKnowledge.all()
+        if (all.isEmpty()) {
+            return ToolResult(true, "暂未学习过任何 App", "{\"learned_count\":0,\"message\":\"目前还没有保存任何App学习笔记\"}")
+        }
+        val text = all.joinToString("\n") { appKnowledge.formatCompact(it) }
+        return ToolResult(true, "已学习 ${all.size} 个 App", text)
     }
 
     private fun clickElement(args: JSONObject): ToolResult {
@@ -400,6 +571,7 @@ class PhoneToolExecutor(private val context: Context) {
         val idx = if (hasIdx) args.optInt("idx", -1) else -1
         val resId = args.optString("res_id").trim()
         val text = args.optString("text").trim()
+        val retryHint = "不要放弃！立刻换办法做到底：1) 重新 get_screen_elements 找同义词或 d=\"icon\" 图标按钮；2) swipe_screen 上下滑动翻找；3) 调 look_at_screen 视觉截屏找目标坐标再用 click_xy；4) 返回或换其他入口。"
 
         // Cross-check idx against expected text to prevent off-by-one LLM misclicks
         if (idx >= 0 && text.isNotEmpty() && !svc.snapshotElementMatchesText(idx, text)) {
@@ -423,10 +595,17 @@ class PhoneToolExecutor(private val context: Context) {
         }
         if (text.isNotEmpty()) {
             val (ok, msg) = svc.clickByText(text)
-            return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+            val payload = JSONObject().put("ok", ok).put("message", msg).apply {
+                if (!ok) put("hint", retryHint)
+            }.toString()
+            return ToolResult(ok, msg, payload)
         }
         if (idx >= 0) {
-            return ToolResult(false, "编号 $idx 无效或已失效，请重新读屏", "{\"ok\":false,\"error\":\"stale idx\"}")
+            return ToolResult(
+                false,
+                "编号 $idx 无效或已失效，请重新读屏",
+                JSONObject().put("ok", false).put("error", "stale idx").put("hint", retryHint).toString()
+            )
         }
         return ToolResult(false, "未提供 idx、res_id 或 text", "{\"error\":\"missing target\"}")
     }
@@ -463,7 +642,10 @@ class PhoneToolExecutor(private val context: Context) {
         val idx = if (args.has("idx") && !args.isNull("idx")) args.optInt("idx", -1) else -1
         val autoSend = args.optBoolean("auto_send", false)
         val (ok, msg) = svc.inputText(text, hint.ifBlank { null }, idx, autoSend)
-        return ToolResult(ok, msg, JSONObject().put("ok", ok).put("message", msg).toString())
+        val payload = JSONObject().put("ok", ok).put("message", msg).apply {
+            if (!ok) put("hint", "不要放弃！先用 click_element 或 look_at_screen+click_xy 点开真实输入框，再调 input_text。")
+        }.toString()
+        return ToolResult(ok, msg, payload)
     }
 
     private fun pressNavigation(action: String): ToolResult {
